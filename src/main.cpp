@@ -99,17 +99,15 @@ static bool patch_strstr(uintptr_t fn) {
     //   cave+20 ldr x16,#8
     //   cave+24 br x16
     //   cave+28 .quad fn+16
-    //   cave+36 mov x0,#0
-    //   cave+40 ldp x29,x30,[sp],#16
-    //   cave+44 ret
-    put32(cave + 0, 0xb4000120u);        // cbz x0, +36 -> cave+36 (imm19=9, 0xB4000000|9<<5=0xb4000120)
+    //   cave+36 mov x0,#0    (NULL path: stp was skipped, so do NOT pop stack)
+    //   cave+40 ret
+    put32(cave + 0, 0xb4000120u);        // cbz x0, +36 -> cave+36 (0xB4000000 | 9<<5)
     memcpy(cave + 4, original, 16);
     put32(cave + 20, 0x58000050u);       // ldr x16,#8
     put32(cave + 24, 0xd61f0200u);       // br x16
     put64(cave + 28, uint64_t(fn + 16));
     put32(cave + 36, 0xd2800000u);       // mov x0,#0
-    put32(cave + 40, 0xa8c17bfdu);       // ldp x29,x30,[sp],#16
-    put32(cave + 44, 0xd65f03c0u);       // ret
+    put32(cave + 40, 0xd65f03c0u);       // ret
 
     memcpy(addr, &head, 4);              // ldr x16,#8 at fn+0
     put32(addr + 4, 0xd61f0200u);        // br x16 at fn+4
