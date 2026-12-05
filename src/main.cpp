@@ -2,6 +2,7 @@
 #include <dlfcn.h>
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 
@@ -176,8 +177,8 @@ public:
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs* args) override {
-        if (!args || !args->niceName) return;
-        if (strstr(args->niceName, "com.netease.cloudmusic") != nullptr) {
+        if (!args || !args->nice_name) return;
+        if (strstr(args->nice_name, "com.netease.cloudmusic") != nullptr) {
             installHooks();
         }
     }

@@ -20,4 +20,4 @@ target_include_directories(netease_profile_zygisk PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/dobby/include"
 )
 
-target_link_libraries(netease_profile_zygisk dobby)
+target_link_libraries(netease_profile_zygisk dobby_static dl)
