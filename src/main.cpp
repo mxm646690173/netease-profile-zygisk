@@ -102,7 +102,7 @@ static bool patch_strstr(uintptr_t fn) {
     //   cave+36 mov x0,#0
     //   cave+40 ldp x29,x30,[sp],#16
     //   cave+44 ret
-    put32(cave + 0, 0x34000120u);        // cbz x0, +36 -> cave+36 (imm19=9, encoded 9<<5=0x120)
+    put32(cave + 0, 0xb4000120u);        // cbz x0, +36 -> cave+36 (imm19=9, 0xB4000000|9<<5=0xb4000120)
     memcpy(cave + 4, original, 16);
     put32(cave + 20, 0x58000050u);       // ldr x16,#8
     put32(cave + 24, 0xd61f0200u);       // br x16
