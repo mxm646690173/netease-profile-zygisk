@@ -85,32 +85,36 @@ static bool patch_strstr(uintptr_t fn) {
         return false;
     }
 
-    // ARM64 cave v3: only replace the FIRST instruction (stp x29,x30,[sp,#-16]!) with
-    // a branch to cave. Original instruction 1 (f9000bf3 str x19,[sp,#8]) onward is NOT
-    // PC-relative, so we replay instruction #1 only at fn+4 in its original location.
-    // Strategy: cave saves x16, checks x0==NULL; if NULL return 0; else execute the
-    // original first instruction (a9be7bfd) here (not PC-relative), then jump to fn+4.
-    //   fn+0:    ldr x16,#8 ; br x16 ; .quad cave   (overwrites only first 16 bytes)
-    //   cave+0:  cbz x0, null_case(+32)  imm19=(32-0)/4=8 -> 0x34000100
-    //   cave+4:  stp x29,x30,[sp,#-16]!  (original insn #0, not PC-relative)
-    //   cave+8:  ldr x16,#8
-    //   cave+12: br x16
-    //   cave+16: .quad fn+4     (resume original insn #1 at its real address)
-    //   cave+24: mov x0,#0
-    //   cave+28: ldp x29,x30,[sp],#16  (balance stack for NULL path)
-    //   cave+32: ret
-    // Wait: the NULL path must not execute stp; correct offsets below.
-    put32(cave + 0,  0x340000c0u); // cbz x0, +24 -> cave+24
-    put32(cave + 4,  original[0]); // replay insn#0 a9be7bfd (not PC-relative)
-    put32(cave + 8,  0x58000050u); // ldr x16,#8
-    put32(cave + 12, 0xd61f0200u); // br x16
-    put64(cave + 16, uint64_t(fn + 4));
-    put32(cave + 24, 0xd2800000u); // mov x0,#0
-    put32(cave + 28, 0xd65f03c0u); // ret
+    // ARM64 cave v4 (correct): original strstr prologue bytes:
+    //   fn+0 a9be7bfd stp x29,x30,[sp,#-16]!   non-PC-rel
+    //   fn+4 f9000bf3 str x19,[sp,#8]          non-PC-rel
+    //   fn+8 910003fd mov x29,sp               non-PC-rel
+    //   fn+12 aa0103f3 mov x19,x1              non-PC-rel
+    //   fn+16 34000721 cbz w1,...              PC-relative -> must run at original address
+    // We overwrite fn+0..fn+15 with ldr x16,#8;br x16;.quad cave.
+    // Cave checks x0 (haystack): NULL -> return 0; non-NULL -> replay the 4 saved
+    // non-PC-rel instructions, then jump back to fn+16 where PC-relative code resumes.
+    //   cave+0  cbz x0, null_case(+52)         0x340000d0
+    //   cave+4..19  original[0..15] (4 insns)
+    //   cave+20 ldr x16,#8
+    //   cave+24 br x16
+    //   cave+28 .quad fn+16
+    //   cave+36 mov x0,#0
+    //   cave+40 ldp x29,x30,[sp],#16
+    //   cave+44 ret
+    put32(cave + 0, 0x340000d0u);        // cbz x0 -> cave+52? recompute: +52/4=13 -> 0x340000d0 jumps to PC+52 = cave+52. Need null at +36.
+    put32(cave + 0, 0x34000009u);        // cbz x0, +36 -> cave+36 (imm19=9)
+    memcpy(cave + 4, original, 16);
+    put32(cave + 20, 0x58000050u);       // ldr x16,#8
+    put32(cave + 24, 0xd61f0200u);       // br x16
+    put64(cave + 28, uint64_t(fn + 16));
+    put32(cave + 36, 0xd2800000u);       // mov x0,#0
+    put32(cave + 40, 0xa8c17bfdu);       // ldp x29,x30,[sp],#16
+    put32(cave + 44, 0xd65f03c0u);       // ret
 
-    memcpy(addr, &head, 4);        // overwrite insn#0 with ldr x16,#8
-    put32(addr + 4, 0xd61f0200u);  // br x16
-    put64(addr + 8, uint64_t(cave));
+    memcpy(addr, &head, 4);              // ldr x16,#8 at fn+0
+    put32(addr + 4, 0xd61f0200u);        // br x16 at fn+4
+    put64(addr + 8, uint64_t(cave));     // .quad cave at fn+8
 
     __builtin___clear_cache(reinterpret_cast<char *>(addr), reinterpret_cast<char *>(addr + 16));
     __builtin___clear_cache(reinterpret_cast<char *>(cave), reinterpret_cast<char *>(cave + 44));
