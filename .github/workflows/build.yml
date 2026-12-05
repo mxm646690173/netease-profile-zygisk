@@ -44,6 +44,7 @@ jobs:
               -DANDROID_ABI="$ABI" \
               -DANDROID_PLATFORM=android-28 \
               -DANDROID_STL=c++_static \
+              -DDOBBY_GENERATE_SHARED=OFF \
               -DCMAKE_BUILD_TYPE=Release
             cmake --build "build/$ABI" -j2
             cp "build/$ABI/libnetease_profile_zygisk.so" "zygisk/$ABI.so"
