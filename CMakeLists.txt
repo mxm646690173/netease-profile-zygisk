@@ -5,19 +5,9 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/zygisk.hpp")
-  message(FATAL_ERROR "zygisk.hpp not found. Copy topjohnwu/zygisk-module-sample/module/jni/zygisk.hpp")
+  message(FATAL_ERROR "zygisk.hpp not found")
 endif()
-
-if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dobby/CMakeLists.txt")
-  message(FATAL_ERROR "Dobby source not found. Clone LSPosed/Dobby into ./dobby")
-endif()
-add_subdirectory(dobby)
 
 add_library(netease_profile_zygisk SHARED src/main.cpp)
-
-target_include_directories(netease_profile_zygisk PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}"
-  "${CMAKE_CURRENT_SOURCE_DIR}/dobby/include"
-)
-
-target_link_libraries(netease_profile_zygisk dobby dl)
+target_include_directories(netease_profile_zygisk PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(netease_profile_zygisk log)

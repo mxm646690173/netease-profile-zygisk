@@ -1,200 +1,177 @@
 #include <android/log.h>
-#include <dlfcn.h>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <cstdint>
-#include <string>
-#include <unordered_map>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
-#include "dobby.h"
 #include "zygisk.hpp"
 
 #define LOG_TAG "NeteaseProfileZygisk"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-static const char* PROFILE_PATH = "/data/local/tmp/lsp_device_profile.json";
-static std::unordered_map<std::string, std::string> g_values;
-static bool g_loaded = false;
-static bool g_hooked = false;
+// Crash evidence from LDPlayer x86_64 + houdini:
+//   /system/vendor/lib64/arm64/libc.so (strstr+20)
+//   libmsaoaidsec.so+0x20cf4 calls strstr(NULL, ...)
+// strstr+20 offset 0xc557c => function entry 0xc5568.
+static const uintptr_t ARM64_LIBC_STRSTR_OFFSET = 0xc5568;
 
-struct prop_info;
+static bool g_target = false;
 
-using SysPropGetFn = int (*)(const char*, char*);
-using SysPropReadFn = int (*)(const prop_info*, char*, char*);
-using PropCallback = void (*)(void*, const char*, const char*, uint32_t);
-using SysPropReadCallbackFn = void (*)(const prop_info*, PropCallback, void*);
-
-static SysPropGetFn orig_get = nullptr;
-static SysPropReadFn orig_read = nullptr;
-static SysPropReadCallbackFn orig_read_callback = nullptr;
-
-static std::string findJsonString(const std::string& text, const std::string& key) {
-    std::string needle = "\"" + key + "\"";
-    size_t p = text.find(needle);
-    if (p == std::string::npos) return "";
-    p = text.find(':', p + needle.size());
-    if (p == std::string::npos) return "";
-    p = text.find('"', p + 1);
-    if (p == std::string::npos) return "";
-    size_t start = p + 1;
-    size_t end = text.find('"', start);
-    if (end == std::string::npos) return "";
-    return text.substr(start, end - start);
+static uint64_t page_base(uint64_t x) {
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 4096;
+    return x & ~(uint64_t(ps) - 1);
 }
 
-static void loadProfile() {
-    if (g_loaded) return;
-    g_loaded = true;
+static void put32(uint8_t *p, uint32_t v) {
+    memcpy(p, &v, 4);
+}
 
-    FILE* f = fopen(PROFILE_PATH, "rb");
-    if (!f) {
-        LOGE("profile not found: %s", PROFILE_PATH);
-        return;
+static void put64(uint8_t *p, uint64_t v) {
+    memcpy(p, &v, 8);
+}
+
+static uintptr_t find_map_base(const char *needle) {
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return 0;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long start = 0, end = 0, offset = 0;
+        int n = 0;
+        if (sscanf(line, "%lx-%lx %*4s %lx %*x:%*x %*lu %n", &start, &end, &offset, &n) >= 3) {
+            const char *path = line + n;
+            while (*path == ' ' || *path == '\t') path++;
+            if (offset == 0 && strstr(path, needle)) {
+                fclose(f);
+                return uintptr_t(start);
+            }
+        }
     }
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (size <= 0 || size > 1024 * 1024) {
-        fclose(f);
-        LOGE("bad profile size: %ld", size);
-        return;
-    }
-    std::string text(static_cast<size_t>(size), '\0');
-    fread(text.data(), 1, text.size(), f);
     fclose(f);
-
-    const char* keys[] = {
-        "model", "brand", "device", "product", "board", "hardware",
-        "cpuType", "cpuModel", "cpuAbi", "cpuAbiList", "romName", "romManufacturer",
-        "fingerprint", "buildId", "baseband", "release", "sdkInt",
-        "operator", "operatorName", "countryIso", "language", "timezone"
-    };
-    for (auto k : keys) {
-        std::string v = findJsonString(text, k);
-        if (!v.empty()) g_values[k] = v;
-    }
-
-    if (g_values.find("cpuAbi") == g_values.end()) g_values["cpuAbi"] = "arm64-v8a";
-    if (g_values.find("cpuAbiList") == g_values.end()) g_values["cpuAbiList"] = "arm64-v8a,armeabi-v7a,armeabi";
-
-    LOGI("profile loaded, values=%zu", g_values.size());
+    return 0;
 }
 
-static const char* spoofValue(const char* name) {
-    if (!name) return nullptr;
-    auto get = [](const char* k) -> const char* {
-        auto it = g_values.find(k);
-        return it == g_values.end() ? nullptr : it->second.c_str();
-    };
+static bool patch_strstr(uintptr_t fn) {
+    uint8_t *addr = reinterpret_cast<uint8_t *>(fn);
+    uint32_t head[2] = {0x58000050u, 0xd61f0200u}; // ldr x16,#8 ; br x16
+    uint8_t cur[8] = {0};
+    memcpy(cur, addr, 8);
+    if (memcmp(cur, head, sizeof(head)) == 0) {
+        LOGI("strstr already patched at %llx", (unsigned long long)fn);
+        return true;
+    }
 
-    if (strcmp(name, "ro.product.cpu.abi") == 0) return get("cpuAbi");
-    if (strcmp(name, "ro.product.cpu.abilist") == 0) return get("cpuAbiList");
-    if (strcmp(name, "ro.product.cpu.abi64") == 0) return "arm64-v8a";
-    if (strcmp(name, "ro.product.cpu.abilist64") == 0) return "arm64-v8a";
-    if (strcmp(name, "ro.product.cpu.abilist32") == 0) return "armeabi-v7a,armeabi";
-    if (strncmp(name, "ro.odm.product.cpu.abi", 22) == 0) return get("cpuAbiList");
-    if (strncmp(name, "ro.system.product.cpu.abi", 25) == 0) return get("cpuAbiList");
-    if (strncmp(name, "ro.vendor.product.cpu.abi", 25) == 0) return get("cpuAbiList");
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 4096;
+    uint64_t s = page_base(fn);
+    uint64_t e = page_base(fn + 16) + uint64_t(ps);
+    if (mprotect(reinterpret_cast<void *>(s), size_t(e - s), PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        LOGE("mprotect RXW failed errno=%d", errno);
+        return false;
+    }
 
-    if (strcmp(name, "ro.build.characteristics") == 0) return "phone";
-    if (strcmp(name, "ro.boot.qemu") == 0) return "0";
-    if (strcmp(name, "ro.kernel.qemu") == 0) return "0";
+    uint8_t original[16];
+    memcpy(original, addr, 16);
 
-    if (strcmp(name, "ro.product.model") == 0) return get("model");
-    if (strcmp(name, "ro.product.brand") == 0) return get("brand");
-    if (strcmp(name, "ro.product.device") == 0) return get("device");
-    if (strcmp(name, "ro.product.name") == 0) return get("product");
-    if (strcmp(name, "ro.product.board") == 0) return get("board");
-    if (strcmp(name, "ro.board.platform") == 0) return get("cpuModel");
-    if (strcmp(name, "ro.hardware") == 0) return get("hardware");
-    if (strcmp(name, "ro.build.fingerprint") == 0) return get("fingerprint");
-    if (strcmp(name, "ro.build.id") == 0) return get("buildId");
-    if (strcmp(name, "ro.build.version.release") == 0) return get("release");
-    if (strcmp(name, "ro.build.version.sdk") == 0) return get("sdkInt");
-    if (strcmp(name, "gsm.version.baseband") == 0) return get("baseband");
+    uint8_t *cave = static_cast<uint8_t *>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (cave == MAP_FAILED) {
+        LOGE("mmap cave failed errno=%d", errno);
+        mprotect(reinterpret_cast<void *>(s), size_t(e - s), PROT_READ | PROT_EXEC);
+        return false;
+    }
+
+    // ARM64 cave:
+    //   stp x29,x30,[sp,#-16]!
+    //   cbz x0, null_case
+    //   ldp x29,x30,[sp],#16
+    //   ldr x16,#8
+    //   br x16
+    //   .quad original+16
+    // null_case:
+    //   mov x0,#0
+    //   ldp x29,x30,[sp],#16
+    //   ret
+    put32(cave + 0,  0xa9bf7bfdu);
+    put32(cave + 4,  0x340000c0u); // cbz x0, +24 bytes -> null_case
+    put32(cave + 8,  0xa8c17bfdu);
+    put32(cave + 12, 0x58000050u);
+    put32(cave + 16, 0xd61f0200u);
+    put64(cave + 20, uint64_t(fn + 16));
+    put32(cave + 28, 0xd2800000u);
+    put32(cave + 32, 0xa8c17bfdu);
+    put32(cave + 36, 0xd65f03c0u);
+
+    memcpy(addr, head, 8);
+    put64(addr + 8, uint64_t(cave));
+
+    __builtin___clear_cache(reinterpret_cast<char *>(addr), reinterpret_cast<char *>(addr + 16));
+    __builtin___clear_cache(reinterpret_cast<char *>(cave), reinterpret_cast<char *>(cave + 40));
+
+    mprotect(reinterpret_cast<void *>(s), size_t(e - s), PROT_READ | PROT_EXEC);
+
+    LOGI("patched houdini arm64 libc strstr: fn=%llx cave=%llx orig16=%08x",
+         (unsigned long long)fn, (unsigned long long)cave, original[0]);
+    return true;
+}
+
+static void *patch_thread(void *) {
+    LOGI("patch thread started");
+    for (int i = 0; i < 6000; i++) {
+        uintptr_t base = find_map_base("/arm64/libc.so");
+        if (base) {
+            uintptr_t fn = base + ARM64_LIBC_STRSTR_OFFSET;
+            if (patch_strstr(fn)) {
+                LOGI("patch done base=%llx", (unsigned long long)base);
+                return nullptr;
+            }
+        }
+        usleep(5000);
+    }
+    LOGE("arm64 libc not found or patch failed");
     return nullptr;
-}
-
-static int my_get(const char* name, char* value) {
-    int ret = orig_get(name, value);
-    const char* fake = spoofValue(name);
-    if (fake && value) {
-        strcpy(value, fake);
-        return static_cast<int>(strlen(fake));
-    }
-    return ret;
-}
-
-static int my_read(const prop_info* pi, char* name, char* value) {
-    int ret = orig_read(pi, name, value);
-    const char* fake = spoofValue(name);
-    if (fake && value) strcpy(value, fake);
-    return ret;
-}
-
-struct CallbackCtx {
-    PropCallback orig_callback;
-    void* orig_cookie;
-};
-
-static void wrapped_callback(void* ctxp, const char* name, const char* value, uint32_t serial) {
-    auto* ctx = static_cast<CallbackCtx*>(ctxp);
-    const char* fake = spoofValue(name);
-    ctx->orig_callback(ctx->orig_cookie, name, fake ? fake : value, serial);
-}
-
-static void my_read_callback(const prop_info* pi, PropCallback callback, void* cookie) {
-    if (!callback) {
-        orig_read_callback(pi, callback, cookie);
-        return;
-    }
-    CallbackCtx ctx{callback, cookie};
-    orig_read_callback(pi, wrapped_callback, &ctx);
-}
-
-static void installHooks() {
-    if (g_hooked) return;
-    g_hooked = true;
-    loadProfile();
-
-    orig_get = reinterpret_cast<SysPropGetFn>(dlsym(RTLD_DEFAULT, "__system_property_get"));
-    orig_read = reinterpret_cast<SysPropReadFn>(dlsym(RTLD_DEFAULT, "__system_property_read"));
-    orig_read_callback = reinterpret_cast<SysPropReadCallbackFn>(dlsym(RTLD_DEFAULT, "__system_property_read_callback"));
-
-    if (orig_get) DobbyHook(reinterpret_cast<void*>(orig_get), reinterpret_cast<dobby_dummy_func_t>(my_get), reinterpret_cast<dobby_dummy_func_t*>(&orig_get));
-    if (orig_read) DobbyHook(reinterpret_cast<void*>(orig_read), reinterpret_cast<dobby_dummy_func_t>(my_read), reinterpret_cast<dobby_dummy_func_t*>(&orig_read));
-    if (orig_read_callback) DobbyHook(reinterpret_cast<void*>(orig_read_callback), reinterpret_cast<dobby_dummy_func_t>(my_read_callback), reinterpret_cast<dobby_dummy_func_t*>(&orig_read_callback));
-
-    LOGI("hooks installed");
 }
 
 class ProfileModule : public zygisk::ModuleBase {
 public:
-    void onLoad(zygisk::Api* api, JNIEnv* env) override {
+    void onLoad(zygisk::Api *api, JNIEnv *) override {
         this->api = api;
-        this->env = env;
         LOGI("onLoad");
     }
 
-    void preAppSpecialize(zygisk::AppSpecializeArgs* args) override {
-        if (!args || !args->nice_name || !env) return;
-        const char* name = env->GetStringUTFChars(args->nice_name, nullptr);
+    void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
+        if (!args || !args->nice_name) return;
+        JNIEnv *env = this->env;
+        if (!env) return;
+        const char *name = env->GetStringUTFChars(args->nice_name, nullptr);
         if (!name) return;
-        bool target = strstr(name, "com.netease.cloudmusic") != nullptr;
+        g_target = strstr(name, "com.netease.cloudmusic") != nullptr;
         env->ReleaseStringUTFChars(args->nice_name, name);
-        if (target) {
-            installHooks();
-        }
+        if (g_target) LOGI("target app detected");
     }
 
-    void postAppSpecialize(const zygisk::AppSpecializeArgs*) override {}
-    void preServerSpecialize(zygisk::ServerSpecializeArgs*) override {}
-    void postServerSpecialize(const zygisk::ServerSpecializeArgs*) override {}
+    void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
+        if (!g_target) return;
+        pthread_t t;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&t, &attr, patch_thread, nullptr) != 0) {
+            LOGE("pthread_create failed");
+        }
+        pthread_attr_destroy(&attr);
+    }
+
+    void preServerSpecialize(zygisk::ServerSpecializeArgs *) override {}
+    void postServerSpecialize(const zygisk::ServerSpecializeArgs *) override {}
 
 private:
-    zygisk::Api* api = nullptr;
-    JNIEnv* env = nullptr;
+    zygisk::Api *api = nullptr;
+    JNIEnv *env = nullptr;
 };
 
 REGISTER_ZYGISK_MODULE(ProfileModule)
