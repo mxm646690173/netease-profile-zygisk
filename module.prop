@@ -1,0 +1,7 @@
+id=netease_profile_zygisk
+name=Netease Profile Zygisk
+version=1.0
+versionCode=1
+author=mxm646690173
+description=Spoof native system properties for NetEase Cloud Music from shared profile JSON
+zygisk=true

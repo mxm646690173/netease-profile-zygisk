@@ -1,0 +1,47 @@
+name: Build Netease Profile Zygisk
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build zygisk libs with NDK
+        shell: bash
+        run: |
+          set -e
+          export NDK="$ANDROID_NDK_LATEST_HOME"
+          echo "NDK=$NDK"
+          mkdir -p zygisk
+
+          build_abi() {
+            ABI="$1"
+            cmake -S . -B "build/$ABI" \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="$ABI" \
+              -DANDROID_PLATFORM=android-28 \
+              -DANDROID_STL=c++_static \
+              -DCMAKE_BUILD_TYPE=Release
+            cmake --build "build/$ABI" -j2
+            cp "build/$ABI/libnetease_profile_zygisk.so" "zygisk/$ABI.so"
+          }
+
+          build_abi arm64-v8a
+          build_abi x86_64
+
+      - name: Package module zip
+        shell: bash
+        run: |
+          set -e
+          zip -r netease_profile_zygisk.zip module.prop customize.sh zygisk
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: netease-profile-zygisk
+          path: netease_profile_zygisk.zip
