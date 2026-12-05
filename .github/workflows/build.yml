@@ -20,6 +20,13 @@ jobs:
           path: main/dobby
           fetch-depth: 1
 
+      - name: Checkout zygisk header
+        uses: actions/checkout@v4
+        with:
+          repository: topjohnwu/zygisk-module-sample
+          path: main/zygisk_header
+          fetch-depth: 1
+
       - name: Build zygisk libs with NDK
         shell: bash
         run: |
@@ -27,6 +34,7 @@ jobs:
           cd main
           export NDK="$ANDROID_NDK_LATEST_HOME"
           echo "NDK=$NDK"
+          cp zygisk_header/module/jni/zygisk.hpp ./zygisk.hpp
           mkdir -p zygisk
 
           build_abi() {

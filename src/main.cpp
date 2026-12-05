@@ -161,9 +161,9 @@ static void installHooks() {
     orig_read = reinterpret_cast<SysPropReadFn>(dlsym(RTLD_DEFAULT, "__system_property_read"));
     orig_read_callback = reinterpret_cast<SysPropReadCallbackFn>(dlsym(RTLD_DEFAULT, "__system_property_read_callback"));
 
-    if (orig_get) DobbyHook(reinterpret_cast<void*>(orig_get), reinterpret_cast<void*>(my_get), reinterpret_cast<void**>(&orig_get));
-    if (orig_read) DobbyHook(reinterpret_cast<void*>(orig_read), reinterpret_cast<void*>(my_read), reinterpret_cast<void**>(&orig_read));
-    if (orig_read_callback) DobbyHook(reinterpret_cast<void*>(orig_read_callback), reinterpret_cast<void*>(my_read_callback), reinterpret_cast<void**>(&orig_read_callback));
+    if (orig_get) DobbyHook(reinterpret_cast<void*>(orig_get), reinterpret_cast<dobby_dummy_func_t>(my_get), reinterpret_cast<dobby_dummy_func_t*>(&orig_get));
+    if (orig_read) DobbyHook(reinterpret_cast<void*>(orig_read), reinterpret_cast<dobby_dummy_func_t>(my_read), reinterpret_cast<dobby_dummy_func_t*>(&orig_read));
+    if (orig_read_callback) DobbyHook(reinterpret_cast<void*>(orig_read_callback), reinterpret_cast<dobby_dummy_func_t>(my_read_callback), reinterpret_cast<dobby_dummy_func_t*>(&orig_read_callback));
 
     LOGI("hooks installed");
 }
