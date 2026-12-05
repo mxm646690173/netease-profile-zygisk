@@ -12,20 +12,17 @@ if (NOT EXISTS "${ZYGISK_HPP}")
     SHOW_PROGRESS)
 endif()
 
-include(FetchContent)
-FetchContent_Declare(
-  dobby
-  GIT_REPOSITORY https://github.com/bmax121/Dobby.git
-  GIT_TAG master
-  GIT_SHALLOW TRUE
-)
-FetchContent_MakeAvailable(dobby)
+# Dobby checked out by GitHub Actions into ./dobby
+if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dobby/CMakeLists.txt")
+  message(FATAL_ERROR "Dobby source not found. Clone https://github.com/bmax121/Dobby.git into ./dobby")
+endif()
+add_subdirectory(dobby)
 
 add_library(netease_profile_zygisk SHARED src/main.cpp)
 
 target_include_directories(netease_profile_zygisk PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}"
-  "${dobby_SOURCE_DIR}/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/dobby/include"
 )
 
 target_link_libraries(netease_profile_zygisk dobby)

@@ -10,11 +10,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: main
+
+      - name: Checkout Dobby
+        uses: actions/checkout@v4
+        with:
+          repository: bmax121/Dobby
+          path: main/dobby
+          fetch-depth: 1
 
       - name: Build zygisk libs with NDK
         shell: bash
         run: |
           set -e
+          cd main
           export NDK="$ANDROID_NDK_LATEST_HOME"
           echo "NDK=$NDK"
           mkdir -p zygisk
@@ -38,10 +48,11 @@ jobs:
         shell: bash
         run: |
           set -e
+          cd main
           zip -r netease_profile_zygisk.zip module.prop customize.sh zygisk
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: netease-profile-zygisk
-          path: netease_profile_zygisk.zip
+          path: main/netease_profile_zygisk.zip
