@@ -138,8 +138,9 @@ static void *patch_thread(void *) {
 
 class ProfileModule : public zygisk::ModuleBase {
 public:
-    void onLoad(zygisk::Api *api, JNIEnv *) override {
+    void onLoad(zygisk::Api *api, JNIEnv* env) override {
         this->api = api;
+        this->env = env;
         LOGI("onLoad");
     }
 
