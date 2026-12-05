@@ -16,7 +16,7 @@ jobs:
       - name: Checkout Dobby
         uses: actions/checkout@v4
         with:
-          repository: jmpews/Dobby
+          repository: LSPosed/Dobby
           path: main/dobby
           fetch-depth: 1
 
