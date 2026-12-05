@@ -171,14 +171,19 @@ static void installHooks() {
 
 class ProfileModule : public zygisk::ModuleBase {
 public:
-    void onLoad(zygisk::Api* api, JNIEnv*) override {
+    void onLoad(zygisk::Api* api, JNIEnv* env) override {
         this->api = api;
+        this->env = env;
         LOGI("onLoad");
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs* args) override {
-        if (!args || !args->nice_name) return;
-        if (strstr(args->nice_name, "com.netease.cloudmusic") != nullptr) {
+        if (!args || !args->nice_name || !env) return;
+        const char* name = env->GetStringUTFChars(args->nice_name, nullptr);
+        if (!name) return;
+        bool target = strstr(name, "com.netease.cloudmusic") != nullptr;
+        env->ReleaseStringUTFChars(args->nice_name, name);
+        if (target) {
             installHooks();
         }
     }
@@ -189,6 +194,7 @@ public:
 
 private:
     zygisk::Api* api = nullptr;
+    JNIEnv* env = nullptr;
 };
 
 REGISTER_ZYGISK_MODULE(ProfileModule)
