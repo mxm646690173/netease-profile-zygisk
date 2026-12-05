@@ -37,15 +37,19 @@ jobs:
           cmake --build build/x86_64 -j2
           cp build/x86_64/libnetease_profile_zygisk.so zygisk/x86_64.so
 
-      - name: Package module zip
+      - name: Stage module files for artifact
         shell: bash
         run: |
           set -e
-          cd main
-          zip -r netease_profile_zygisk.zip module.prop customize.sh zygisk
+          mkdir -p module_stage/zygisk
+          cp main/module.prop module_stage/module.prop
+          cp main/customize.sh module_stage/customize.sh
+          cp main/zygisk/x86_64.so module_stage/zygisk/x86_64.so
+          # GitHub wraps file artifacts in an extra zip; uploading a directory
+          # makes the downloaded artifact itself contain module.prop at root.
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: netease-profile-zygisk
-          path: main/netease_profile_zygisk.zip
+          path: module_stage/*
