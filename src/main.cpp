@@ -57,10 +57,10 @@ static uintptr_t find_map_base(const char *needle) {
 
 static bool patch_strstr(uintptr_t fn) {
     uint8_t *addr = reinterpret_cast<uint8_t *>(fn);
-    uint32_t head[2] = {0x58000050u, 0xd61f0200u}; // ldr x16,#8 ; br x16
-    uint8_t cur[8] = {0};
-    memcpy(cur, addr, 8);
-    if (memcmp(cur, head, sizeof(head)) == 0) {
+    uint32_t head = 0x58000050u; // ldr x16,#8
+    uint8_t cur[4] = {0};
+    memcpy(cur, addr, 4);
+    if (memcmp(cur, &head, 4) == 0) {
         LOGI("strstr already patched at %llx", (unsigned long long)fn);
         return true;
     }
@@ -70,7 +70,7 @@ static bool patch_strstr(uintptr_t fn) {
     uint64_t s = page_base(fn);
     uint64_t e = page_base(fn + 16) + uint64_t(ps);
     if (mprotect(reinterpret_cast<void *>(s), size_t(e - s), PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        LOGE("mprotect RXW failed errno=%d", errno);
+        LOGE("mprotect RWX failed errno=%d", errno);
         return false;
     }
 
@@ -85,37 +85,36 @@ static bool patch_strstr(uintptr_t fn) {
         return false;
     }
 
-    // ARM64 cave:
-    //   stp x29,x30,[sp,#-16]!
-    //   cbz x0, null_case
-    //   ldp x29,x30,[sp],#16
-    //   ldr x16,#8
-    //   br x16
-    //   .quad original+16
-    // null_case:
-    //   mov x0,#0
-    //   ldp x29,x30,[sp],#16
-    //   ret
-    put32(cave + 0,  0xa9bf7bfdu);
-    put32(cave + 4,  0x340000c0u); // cbz x0, +24 bytes -> null_case
-    put32(cave + 8,  0xa8c17bfdu);
-    put32(cave + 12, 0x58000050u);
-    put32(cave + 16, 0xd61f0200u);
-    put64(cave + 20, uint64_t(fn + 16));
-    put32(cave + 28, 0xd2800000u);
-    put32(cave + 32, 0xa8c17bfdu);
-    put32(cave + 36, 0xd65f03c0u);
+    // ARM64 cave: NULL haystack -> return NULL; otherwise replay original 16 bytes then jump fn+16
+    //   cave+0:  cbz x0, null_case(+36)       imm19=(36-0)/4=9 -> 0x34000120
+    //   cave+4:  original[0..3]
+    //   cave+8:  original[4..7]
+    //   cave+12: original[8..11]
+    //   cave+16: original[12..15]
+    //   cave+20: ldr x16,#8
+    //   cave+24: br x16
+    //   cave+28: .quad fn+16
+    //   cave+36: mov x0,#0
+    //   cave+40: ret
+    put32(cave + 0,  0x34000120u);
+    memcpy(cave + 4, original, 16);
+    put32(cave + 20, 0x58000050u);
+    put32(cave + 24, 0xd61f0200u);
+    put64(cave + 28, uint64_t(fn + 16));
+    put32(cave + 36, 0xd2800000u);
+    put32(cave + 40, 0xd65f03c0u);
 
-    memcpy(addr, head, 8);
+    memcpy(addr, &head, 4);
+    put32(addr + 4, 0xd61f0200u); // br x16
     put64(addr + 8, uint64_t(cave));
 
     __builtin___clear_cache(reinterpret_cast<char *>(addr), reinterpret_cast<char *>(addr + 16));
-    __builtin___clear_cache(reinterpret_cast<char *>(cave), reinterpret_cast<char *>(cave + 40));
+    __builtin___clear_cache(reinterpret_cast<char *>(cave), reinterpret_cast<char *>(cave + 44));
 
     mprotect(reinterpret_cast<void *>(s), size_t(e - s), PROT_READ | PROT_EXEC);
 
-    LOGI("patched houdini arm64 libc strstr: fn=%llx cave=%llx orig16=%08x",
-         (unsigned long long)fn, (unsigned long long)cave, original[0]);
+    LOGI("patched houdini arm64 libc strstr: fn=%llx cave=%llx",
+         (unsigned long long)fn, (unsigned long long)cave);
     return true;
 }
 
