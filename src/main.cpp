@@ -85,27 +85,31 @@ static bool patch_strstr(uintptr_t fn) {
         return false;
     }
 
-    // ARM64 cave: NULL haystack -> return NULL; otherwise replay original 16 bytes then jump fn+16
-    //   cave+0:  cbz x0, null_case(+36)       imm19=(36-0)/4=9 -> 0x34000120
-    //   cave+4:  original[0..3]
-    //   cave+8:  original[4..7]
-    //   cave+12: original[8..11]
-    //   cave+16: original[12..15]
-    //   cave+20: ldr x16,#8
-    //   cave+24: br x16
-    //   cave+28: .quad fn+16
-    //   cave+36: mov x0,#0
-    //   cave+40: ret
-    put32(cave + 0,  0x34000120u);
-    memcpy(cave + 4, original, 16);
-    put32(cave + 20, 0x58000050u);
-    put32(cave + 24, 0xd61f0200u);
-    put64(cave + 28, uint64_t(fn + 16));
-    put32(cave + 36, 0xd2800000u);
-    put32(cave + 40, 0xd65f03c0u);
+    // ARM64 cave v3: only replace the FIRST instruction (stp x29,x30,[sp,#-16]!) with
+    // a branch to cave. Original instruction 1 (f9000bf3 str x19,[sp,#8]) onward is NOT
+    // PC-relative, so we replay instruction #1 only at fn+4 in its original location.
+    // Strategy: cave saves x16, checks x0==NULL; if NULL return 0; else execute the
+    // original first instruction (a9be7bfd) here (not PC-relative), then jump to fn+4.
+    //   fn+0:    ldr x16,#8 ; br x16 ; .quad cave   (overwrites only first 16 bytes)
+    //   cave+0:  cbz x0, null_case(+32)  imm19=(32-0)/4=8 -> 0x34000100
+    //   cave+4:  stp x29,x30,[sp,#-16]!  (original insn #0, not PC-relative)
+    //   cave+8:  ldr x16,#8
+    //   cave+12: br x16
+    //   cave+16: .quad fn+4     (resume original insn #1 at its real address)
+    //   cave+24: mov x0,#0
+    //   cave+28: ldp x29,x30,[sp],#16  (balance stack for NULL path)
+    //   cave+32: ret
+    // Wait: the NULL path must not execute stp; correct offsets below.
+    put32(cave + 0,  0x340000c0u); // cbz x0, +24 -> cave+24
+    put32(cave + 4,  original[0]); // replay insn#0 a9be7bfd (not PC-relative)
+    put32(cave + 8,  0x58000050u); // ldr x16,#8
+    put32(cave + 12, 0xd61f0200u); // br x16
+    put64(cave + 16, uint64_t(fn + 4));
+    put32(cave + 24, 0xd2800000u); // mov x0,#0
+    put32(cave + 28, 0xd65f03c0u); // ret
 
-    memcpy(addr, &head, 4);
-    put32(addr + 4, 0xd61f0200u); // br x16
+    memcpy(addr, &head, 4);        // overwrite insn#0 with ldr x16,#8
+    put32(addr + 4, 0xd61f0200u);  // br x16
     put64(addr + 8, uint64_t(cave));
 
     __builtin___clear_cache(reinterpret_cast<char *>(addr), reinterpret_cast<char *>(addr + 16));
