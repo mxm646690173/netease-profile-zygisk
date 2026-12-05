@@ -45,8 +45,8 @@ jobs:
           cp main/module.prop module_stage/module.prop
           cp main/customize.sh module_stage/customize.sh
           cp main/zygisk/x86_64.so module_stage/zygisk/x86_64.so
-          # GitHub wraps file artifacts in an extra zip; uploading a directory
-          # makes the downloaded artifact itself contain module.prop at root.
+          chmod 644 module_stage/module.prop module_stage/customize.sh
+          chmod 755 module_stage/zygisk module_stage/zygisk/x86_64.so
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

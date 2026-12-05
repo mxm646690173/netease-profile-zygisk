@@ -1,7 +1,7 @@
 id=netease_profile_zygisk
-name=Netease Houdini Strstr Fix
-version=1.1
-versionCode=2
+name=Netease Anti-Tamper Bypass
+version=2.0
+versionCode=3
 author=mxm646690173
-description=Patch houdini arm64 libc strstr NULL safety for NetEase Cloud Music
+description=Neutralize libmsaoaidsec self-kill by mapping the 0xdead1007 trap address writable
 zygisk=true
