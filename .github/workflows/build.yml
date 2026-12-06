@@ -41,15 +41,14 @@ jobs:
         shell: bash
         run: |
           set -e
-          mkdir -p module_stage/zygisk module_stage/META-INF/com/google/android
+          mkdir -p module_stage/zygisk
           cp main/module.prop module_stage/module.prop
           cp main/customize.sh module_stage/customize.sh
+          cp main/update-binary module_stage/update-binary
           cp main/zygisk/x86_64.so module_stage/zygisk/x86_64.so
-          cp main/META-INF/com/google/android/update-binary module_stage/META-INF/com/google/android/update-binary
-          cp main/META-INF/com/google/android/updater-script module_stage/META-INF/com/google/android/updater-script
           chmod 644 module_stage/module.prop module_stage/customize.sh
           chmod 755 module_stage/zygisk module_stage/zygisk/x86_64.so
-          chmod 755 module_stage/META-INF/com/google/android/update-binary
+          chmod 755 module_stage/update-binary
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
