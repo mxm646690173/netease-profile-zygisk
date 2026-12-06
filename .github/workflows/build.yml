@@ -37,21 +37,28 @@ jobs:
           cmake --build build/x86_64 -j2
           cp build/x86_64/libnetease_profile_zygisk.so zygisk/x86_64.so
 
-      - name: Stage module files for artifact
+      - name: Package installable module zip
         shell: bash
         run: |
           set -e
-          mkdir -p module_stage/zygisk
+          rm -rf module_stage
+          mkdir -p module_stage/META-INF/com/google/android module_stage/zygisk
           cp main/module.prop module_stage/module.prop
           cp main/customize.sh module_stage/customize.sh
-          cp main/update-binary module_stage/update-binary
+          cp main/META-INF/com/google/android/update-binary module_stage/META-INF/com/google/android/update-binary
+          cp main/META-INF/com/google/android/updater-script module_stage/META-INF/com/google/android/updater-script
           cp main/zygisk/x86_64.so module_stage/zygisk/x86_64.so
           chmod 644 module_stage/module.prop module_stage/customize.sh
           chmod 755 module_stage/zygisk module_stage/zygisk/x86_64.so
-          chmod 755 module_stage/update-binary
+          chmod 755 module_stage/META-INF/com/google/android/update-binary
+          cd module_stage
+          # zip -D omits directory entries; no data-descriptor flag -> Android unzip compatible
+          zip -D -r -9 ../netease_profile_zygisk.zip .
+          cd ..
+          unzip -l netease_profile_zygisk.zip
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: netease-profile-zygisk
-          path: module_stage/*
+          path: netease_profile_zygisk.zip
