@@ -1,44 +1,8 @@
-#!/sbin/sh
-# Installer for: Netease Anti-Tamper Bypass (Zygisk)
-# Purpose: install the x86_64 Zygisk library that maps the 0xdead1007
-#          self-kill address as writable, so libmsaoaidsec.so cannot
-#          abort NetEase Cloud Music with SIGSEGV on this emulator.
+#!/system/bin/sh
+##########################################################################################
+# Magisk module installer
+##########################################################################################
+SKIPUNZIP=0
 
-umask 022
-
-API="$1"
-ZIPFILE="$2"
-MODPATH="$3"
-
-ui_print() { echo "$1"; }
-
-[ -z "$ZIPFILE" -o -z "$MODPATH" ] && {
-  ui_print "! Installer arguments missing"
-  exit 1
-}
-
-ui_print " "
-ui_print "- Netease Anti-Tamper Bypass v2.0"
-ui_print "- Zygisk module for NetEase Cloud Music"
-ui_print " "
-
-mkdir -p "$MODPATH" || { ui_print "! Cannot create module dir"; exit 1; }
-
-ui_print "- Extracting module files"
-unzip -o "$ZIPFILE" -x 'META-INF/*' -d "$MODPATH" >/dev/null 2>&1 || {
-  ui_print "! Failed to extract module files"
-  exit 1
-}
-
-ui_print "- Applying permissions"
-set_perm_recursive "$MODPATH" 0 0 0755 0644 2>/dev/null || true
-chmod 0755 "$MODPATH/zygisk" 2>/dev/null || true
-chmod 0755 "$MODPATH/zygisk/x86_64.so" 2>/dev/null || true
-
-[ -f "$MODPATH/customize.sh" ] && {
-  . "$MODPATH/customize.sh" 2>/dev/null || true
-}
-
-ui_print "- Done. Reboot to load the Zygisk module."
-ui_print " "
-exit 0
+ui_print("- Netease Anti-Tamper Bypass v2.1")
+ui_print("- Zygisk module for NetEase Cloud Music")

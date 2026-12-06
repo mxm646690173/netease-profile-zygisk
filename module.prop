@@ -1,7 +1,7 @@
 id=netease_profile_zygisk
 name=Netease Anti-Tamper Bypass
-version=2.0
-versionCode=3
+version=2.1
+versionCode=4
 author=mxm646690173
 description=Neutralize libmsaoaidsec self-kill by mapping the 0xdead1007 trap address writable
 zygisk=true
