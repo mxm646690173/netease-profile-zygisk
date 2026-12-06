@@ -4,6 +4,7 @@
 #include <cstring>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <ucontext.h>
 #include <unistd.h>
 #include "zygisk.hpp"
@@ -69,6 +70,18 @@ static void install_bypass() {
 }
 
 
+
+// Hide x86 CPU identity: bind-mount LDPlayer ARM cpuinfo template over /proc/cpuinfo.
+// In postAppSpecialize the app has its own mount namespace, so this is per-app only.
+static void hide_x86_cpuinfo() {
+    const char *tmpl = "/system/vendor/lib64/arm64/cpuinfo";
+    const char *target = "/proc/cpuinfo";
+    if (mount(tmpl, target, nullptr, MS_BIND, nullptr) == 0) {
+        LOGI("mounted ARM cpuinfo over /proc/cpuinfo");
+    } else {
+        LOGE("cpuinfo bind mount failed errno=%d", errno);
+    }
+}
 class ProfileModule : public zygisk::ModuleBase {
 public:
     void onLoad(zygisk::Api *api, JNIEnv *env) override {
@@ -92,7 +105,9 @@ public:
         }
     }
 
-    void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {}
+    void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
+        if (is_target) hide_x86_cpuinfo();
+    }
     void preServerSpecialize(zygisk::ServerSpecializeArgs *) override {}
     void postServerSpecialize(const zygisk::ServerSpecializeArgs *) override {}
 
