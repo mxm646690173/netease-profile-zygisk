@@ -4,7 +4,6 @@
 #include <cstring>
 #include <signal.h>
 #include <sys/mman.h>
-#include <sys/mount.h>
 #include <ucontext.h>
 #include <unistd.h>
 #include "zygisk.hpp"
@@ -70,25 +69,6 @@ static void install_bypass() {
 }
 
 
-// libnetdev CEnvironmentDetect::IsRoot/IsMagisk checks these paths via access/stat.
-// In postAppSpecialize the process has its own mount namespace: remove magisk mounts
-// so su paths disappear, and cover the real /system/xbin/su with an empty tmpfs.
-static void hide_root_paths() {
-    const char *umountTargets[] = {
-        "/system/bin", // magisk tmpfs overlay: holds /system/bin/su and /system/bin/magisk
-        "/sbin",       // magisk tmpfs: holds /sbin/su; /bin symlinks here on some builds
-    };
-    for (const char *p : umountTargets) {
-        if (umount2(p, MNT_DETACH) == 0) LOGI("umounted %s", p);
-    }
-    // Make /system/bin/su (symlink -> ./magisk) a dangling link by removing magisk.
-    // Cover the real setuid su in /system/xbin with an empty tmpfs.
-    if (mount("tmpfs", "/system/xbin", "tmpfs", 0, "mode=755") == 0) {
-        LOGI("covered /system/xbin with empty tmpfs");
-    } else {
-        LOGE("cover /system/xbin failed errno=%d", errno);
-    }
-}
 class ProfileModule : public zygisk::ModuleBase {
 public:
     void onLoad(zygisk::Api *api, JNIEnv *env) override {
@@ -106,16 +86,13 @@ public:
         is_target = target;
         if (target) {
             LOGI("target app detected");
+            api->setOption(zygisk::FORCE_DENYLIST_UNMOUNT);
+            LOGI("forced denylist unmount");
             install_bypass();
         }
     }
 
-    void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
-        if (is_target) {
-            LOGI("hide root paths for target");
-            hide_root_paths();
-        }
-    }
+    void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {}
     void preServerSpecialize(zygisk::ServerSpecializeArgs *) override {}
     void postServerSpecialize(const zygisk::ServerSpecializeArgs *) override {}
 
