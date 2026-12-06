@@ -48,6 +48,7 @@ jobs:
           cp main/META-INF/com/google/android/update-binary module_stage/META-INF/com/google/android/update-binary
           cp main/META-INF/com/google/android/updater-script module_stage/META-INF/com/google/android/updater-script
           cp main/zygisk/x86_64.so module_stage/zygisk/x86_64.so
+          cp main/cpuinfo_arm64_clean module_stage/cpuinfo_arm64_clean
           chmod 644 module_stage/module.prop module_stage/customize.sh
           chmod 755 module_stage/zygisk module_stage/zygisk/x86_64.so
           chmod 755 module_stage/META-INF/com/google/android/update-binary

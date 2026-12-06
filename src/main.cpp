@@ -74,7 +74,7 @@ static void install_bypass() {
 // Hide x86 CPU identity: bind-mount LDPlayer ARM cpuinfo template over /proc/cpuinfo.
 // In postAppSpecialize the app has its own mount namespace, so this is per-app only.
 static void hide_x86_cpuinfo() {
-    const char *tmpl = "/system/vendor/lib64/arm64/cpuinfo";
+    const char *tmpl = "/data/local/tmp/cpuinfo_arm64_clean";
     const char *target = "/proc/cpuinfo";
     if (mount(tmpl, target, nullptr, MS_BIND, nullptr) == 0) {
         LOGI("mounted ARM cpuinfo over /proc/cpuinfo");

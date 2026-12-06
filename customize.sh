@@ -1,3 +1,4 @@
 #!/system/bin/sh
-# Minimal customize: no SKIPUNZIP manipulation, no set_perm calls.
-# Magisk handles zygisk/ native lib permissions automatically.
+# Copy clean ARM64 cpuinfo (SM8750) to stable path for Zygisk bind-mount.
+cp -f "$MODPATH/cpuinfo_arm64_clean" /data/local/tmp/cpuinfo_arm64_clean
+chmod 0644 /data/local/tmp/cpuinfo_arm64_clean
