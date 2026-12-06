@@ -75,9 +75,8 @@ static void install_bypass() {
 // so su paths disappear, and cover the real /system/xbin/su with an empty tmpfs.
 static void hide_root_paths() {
     const char *umountTargets[] = {
-        "/system/bin/magiskpolicy",
-        "/system/bin/magisk",
-        "/sbin",   // magisk tmpfs holding /sbin/su and /bin -> /sbin
+        "/system/bin", // magisk tmpfs overlay: holds /system/bin/su and /system/bin/magisk
+        "/sbin",       // magisk tmpfs: holds /sbin/su; /bin symlinks here on some builds
     };
     for (const char *p : umountTargets) {
         if (umount2(p, MNT_DETACH) == 0) LOGI("umounted %s", p);
