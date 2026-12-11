@@ -2,9 +2,11 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
 #include "zygisk.hpp"
@@ -69,6 +71,41 @@ static void install_bypass() {
     }
 }
 
+static void ensure_characteristics_property() {
+    const char *flag = "/data/local/tmp/lsp_anti_emulator.disabled";
+    const char *value = access(flag, F_OK) == 0 ? "generic" : "phone";
+    struct Candidate { const char *path; bool magisk_subcmd; };
+    Candidate candidates[] = {
+        {"/system/bin/resetprop", false}, {"/sbin/resetprop", false},
+        {"/debug_ramdisk/resetprop", false}, {"/data/adb/magisk/resetprop", false},
+        {"/data/adb/magisk/magisk", true}, {"/data/adb/ksu/bin/resetprop", false},
+        {"/data/adb/ksu/bin/ksu", true}, {nullptr, false}
+    };
+    for (auto &c : candidates) {
+        if (!c.path || access(c.path, X_OK) != 0) continue;
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (c.magisk_subcmd) execl(c.path, c.path, "resetprop", "ro.build.characteristics", value, (char*)nullptr);
+            else execl(c.path, "resetprop", "ro.build.characteristics", value, (char*)nullptr);
+            _exit(127);
+        } else if (pid < 0) { LOGE("fork resetprop failed errno=%d", errno); return; }
+        int st = 0; bool finished=false, timed_out=false, need_next=false;
+        for (int waited=0; waited<300; waited+=10) {
+            pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r == pid) { finished=true; break; }
+            if (r < 0) { LOGE("waitpid resetprop failed errno=%d", errno); return; }
+            usleep(10000);
+        }
+        if (!finished) { timed_out=true; kill(pid, SIGKILL); waitpid(pid, &st, 0); }
+        if (timed_out) { LOGE("resetprop %s timeout; killed", c.path); continue; }
+        int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (rc == 127) { LOGE("resetprop %s exec failed rc=127; try next", c.path); need_next=true; continue; }
+        LOGI("resetprop %s ro.build.characteristics %s rc=%d", c.path, value, rc);
+        return; // 成功或明确失败都结束，不再试其他候选
+    }
+    LOGE("no resetprop executable found; native characteristics fallback skipped");
+}
+
 
 
 // CPU info is handled by houdini per-app; do NOT bind-mount /proc/cpuinfo here.
@@ -93,6 +130,7 @@ public:
             api->setOption(zygisk::FORCE_DENYLIST_UNMOUNT);
             LOGI("forced denylist unmount");
             install_bypass();
+            ensure_characteristics_property();
         }
     }
 
