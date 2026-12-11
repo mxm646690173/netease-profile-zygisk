@@ -73,7 +73,7 @@ static void install_bypass() {
 
 static void ensure_characteristics_property() {
     const char *flag = "/data/local/tmp/lsp_anti_emulator.disabled";
-    const char *value = access(flag, F_OK) == 0 ? "generic" : "phone";
+    const char *value = access(flag, F_OK) == 0 ? "tablet" : "phone";
     struct Candidate { const char *path; bool magisk_subcmd; };
     Candidate candidates[] = {
         {"/system/bin/resetprop", false}, {"/sbin/resetprop", false},
