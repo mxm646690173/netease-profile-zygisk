@@ -10,6 +10,8 @@
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <cstdio>
+#include <sys/system_properties.h>
 #include "zygisk.hpp"
 
 #define LOG_TAG "NeteaseProfileZygisk"
@@ -110,6 +112,78 @@ static void ensure_characteristics_property() {
     LOGE("no resetprop executable found; native characteristics fallback skipped");
 }
 
+// ---- P1: 展示属性 resetprop（opt-in，默认关闭；只改 model/brand/manufacturer，绝不碰 ABI/bridge）----
+static const char kDisplayPropFlag[] = "/data/local/tmp/enable_display_prop_fix";
+static const char kDisplayPropBackup[] = "/data/local/tmp/display_prop_backup.txt";
+
+static void display_resetprop_one(const char *key, const char *value) {
+    const char *rp = "/data/adb/ksu/bin/resetprop";
+    if (access(rp, X_OK) != 0) { LOGE("display prop: resetprop not executable"); return; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl(rp, "resetprop", key, value, (char*)nullptr);
+        _exit(127);
+    } else if (pid < 0) {
+        LOGE("display prop: fork failed errno=%d", errno); return;
+    }
+    int st = 0; bool finished = false;
+    for (int waited = 0; waited < 300; waited += 10) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) { finished = true; break; }
+        if (r < 0) { LOGE("display prop: waitpid failed errno=%d", errno); return; }
+        usleep(10000);
+    }
+    if (!finished) {
+        kill(pid, SIGKILL); waitpid(pid, &st, 0);
+        LOGE("display prop: %s timeout; killed", key); return;
+    }
+    int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    LOGI("display prop resetprop %s=%s rc=%d", key, value, rc);
+}
+
+static void apply_display_props() {
+    // 无完整备份绝不改属性：O_EXCL 只备份一次；open/读值/write 任一失败即 unlink 备份并放弃
+    int fd = open(kDisplayPropBackup, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) {
+        LOGE("display prop: backup open failed errno=%d; skip resetprop", errno);
+        return;
+    }
+    const char *keys[] = { "ro.product.model", "ro.product.brand", "ro.product.manufacturer", nullptr };
+    bool backed_up = true;
+    for (int i = 0; keys[i]; ++i) {
+        char orig[256] = {0};
+        __system_property_get(keys[i], orig);
+        if (orig[0] == '\0') {
+            LOGE("display prop: orig value empty for %s; abort backup", keys[i]);
+            backed_up = false;
+            break;
+        }
+        char line[320];
+        int n = snprintf(line, sizeof(line), "%s=%s\n", keys[i], orig);
+        if (n <= 0 || n >= (int)sizeof(line)) {
+            LOGE("display prop: snprintf failed for %s", keys[i]);
+            backed_up = false;
+            break;
+        }
+        ssize_t wrote = write(fd, line, (size_t)n);
+        if (wrote != (ssize_t)n) {
+            LOGE("display prop: backup write failed for %s errno=%d", keys[i], errno);
+            backed_up = false;
+            break;
+        }
+    }
+    close(fd);
+    if (!backed_up) {
+        unlink(kDisplayPropBackup);
+        LOGE("display prop: incomplete backup removed; skip resetprop");
+        return;
+    }
+    LOGI("display prop: original values backed up once");
+    display_resetprop_one("ro.product.model", "24129PN74G");
+    display_resetprop_one("ro.product.brand", "Xiaomi");
+    display_resetprop_one("ro.product.manufacturer", "xiaomi");
+}
+
 // ---- MuMu ARM cpuinfo view（opt-in，默认关闭，不进启动链）----
 static const char kMumuCpuinfoOut[] = "/data/local/tmp/cpuinfo_arm64_mumu";
 static const char kMumuEnableFlag[] = "/data/local/tmp/enable_mumu_cpuinfo_mount";
@@ -205,6 +279,8 @@ public:
             LOGI("forced denylist unmount");
             install_bypass();
             ensure_characteristics_property();
+            // P1: 展示属性修正仅 flag 存在才启用（默认关闭）
+            if (access(kDisplayPropFlag, F_OK) == 0) apply_display_props();
             g_mumu_target = true;
             g_mumu_mount_enabled = (access(kMumuEnableFlag, F_OK) == 0);
             if (g_mumu_mount_enabled && prepare_cpuinfo_template()) {
