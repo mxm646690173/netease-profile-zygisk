@@ -12,5 +12,4 @@ set_target_properties(shadowhook PROPERTIES
     IMPORTED_LOCATION ${CMAKE_CURRENT_SOURCE_DIR}/libs/arm64-v8a/libshadowhook.so
     INTERFACE_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-target_compile_definitions(netease_profile_zygisk PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
 target_link_libraries(netease_profile_zygisk log shadowhook)
