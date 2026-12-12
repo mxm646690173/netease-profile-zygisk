@@ -207,13 +207,15 @@ public:
             ensure_characteristics_property();
             g_mumu_target = true;
             g_mumu_mount_enabled = (access(kMumuEnableFlag, F_OK) == 0);
-            if (g_mumu_mount_enabled) prepare_cpuinfo_template();
+            if (g_mumu_mount_enabled && prepare_cpuinfo_template()) {
+                // 在 preAppSpecialize（zygote fork child，仍保留 root/cap）执行 mount；
+                // post 实测 unshare EPERM（app 进程无 CAP_SYS_ADMIN），故时机必须是 pre。
+                mumu_per_app_cpuinfo_mount();
+            }
         }
     }
 
-    void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
-        if (g_mumu_target) mumu_per_app_cpuinfo_mount();
-    }
+    void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {}
     void preServerSpecialize(zygisk::ServerSpecializeArgs *) override {}
     void postServerSpecialize(const zygisk::ServerSpecializeArgs *) override {}
 
