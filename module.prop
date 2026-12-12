@@ -1,7 +1,7 @@
 id=netease_profile_zygisk
 name=Netease Anti-Tamper Bypass
-version=2.3
-versionCode=6
+version=2.4
+versionCode=7
 author=mxm646690173
-description=Neutralize libmsaoaidsec self-kill by mapping the 0xdead1007 trap address writable
+description=Neutralize libmsaoaidsec self-kill by mapping the 0xdead1007 trap address writable; MuMu per-app ARM cpuinfo view (opt-in)
 zygisk=true

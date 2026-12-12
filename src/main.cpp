@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -24,6 +25,9 @@ static const uintptr_t TRAP_PAGE = TRAP_ADDR & ~static_cast<uintptr_t>(0xfff);
 static volatile uint8_t *g_trap_page = nullptr;
 static struct sigaction g_old_segv;
 static bool g_has_old_segv = false;
+
+static volatile bool g_mumu_mount_enabled = false;
+static bool g_mumu_target = false;
 
 static void segv_handler(int sig, siginfo_t *info, void *uctx) {
     if (info && reinterpret_cast<uintptr_t>(info->si_addr) == TRAP_ADDR) {
@@ -106,6 +110,76 @@ static void ensure_characteristics_property() {
     LOGE("no resetprop executable found; native characteristics fallback skipped");
 }
 
+// ---- MuMu ARM cpuinfo view（opt-in，默认关闭，不进启动链）----
+static const char kMumuCpuinfoOut[] = "/data/local/tmp/cpuinfo_arm64_mumu";
+static const char kMumuEnableFlag[] = "/data/local/tmp/enable_mumu_cpuinfo_mount";
+
+static bool prepare_cpuinfo_template() {
+    static char src[8192];
+    const char *paths[] = { "/system/lib64/arm64/cpuinfo",
+                            "/system/lib64/houdini/arm64/cpuinfo", nullptr };
+    ssize_t n = 0;
+    for (int i = 0; paths[i]; ++i) {
+        int fd = open(paths[i], O_RDONLY);
+        if (fd < 0) continue;
+        n = read(fd, src, sizeof(src) - 1);
+        close(fd);
+        if (n > 0) break;
+    }
+    if (n <= 0) {
+        LOGE("mumu cpuinfo: read template failed errno=%d", errno);
+        return false;
+    }
+    src[n] = '\0';
+    static char out[8192];
+    size_t oi = 0;
+    char *line = src;
+    while (line && *line && oi + 64 < sizeof(out)) {
+        char *nl = strchr(line, '\n');
+        size_t len = nl ? static_cast<size_t>(nl - line) : strlen(line);
+        if (len >= 8 && strncmp(line, "Hardware", 8) == 0) {
+            const char *repl = "Hardware : Kirin9020";
+            size_t rl = strlen(repl);
+            memcpy(out + oi, repl, rl); oi += rl;
+        } else {
+            memcpy(out + oi, line, len); oi += len;
+        }
+        if (nl) { out[oi++] = '\n'; line = nl + 1; }
+        else line = nullptr;
+    }
+    out[oi] = '\0';
+    int wfd = open(kMumuCpuinfoOut, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (wfd < 0) {
+        LOGE("mumu cpuinfo: open out failed errno=%d", errno);
+        return false;
+    }
+    ssize_t wrote = write(wfd, out, oi);
+    close(wfd);
+    if (wrote != static_cast<ssize_t>(oi)) {
+        LOGE("mumu cpuinfo: write out failed errno=%d", errno);
+        return false;
+    }
+    LOGI("mumu cpuinfo: template ready bytes=%zu", oi);
+    return true;
+}
+
+static void mumu_per_app_cpuinfo_mount() {
+    if (!g_mumu_mount_enabled) return;
+    if (unshare(CLONE_NEWNS) != 0) {
+        LOGE("mumu cpuinfo: unshare failed errno=%d", errno); return;
+    }
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+        LOGE("mumu cpuinfo: make-private failed errno=%d", errno); return;
+    }
+    if (mount(kMumuCpuinfoOut, "/proc/cpuinfo", NULL, MS_BIND, NULL) != 0) {
+        LOGE("mumu cpuinfo: bind cpuinfo failed errno=%d", errno); return;
+    }
+    if (mount(NULL, "/proc/cpuinfo", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) != 0) {
+        LOGE("mumu cpuinfo: remount ro failed errno=%d", errno); return;
+    }
+    LOGI("mumu cpuinfo: per-app mount OK");
+}
+
 
 
 // CPU info is handled by houdini per-app; do NOT bind-mount /proc/cpuinfo here.
@@ -131,10 +205,15 @@ public:
             LOGI("forced denylist unmount");
             install_bypass();
             ensure_characteristics_property();
+            g_mumu_target = true;
+            g_mumu_mount_enabled = (access(kMumuEnableFlag, F_OK) == 0);
+            if (g_mumu_mount_enabled) prepare_cpuinfo_template();
         }
     }
 
-    void postAppSpecialize(const zygisk::AppSpecializeArgs *) override { /* no-op: houdini owns cpuinfo */ }
+    void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
+        if (g_mumu_target) mumu_per_app_cpuinfo_mount();
+    }
     void preServerSpecialize(zygisk::ServerSpecializeArgs *) override {}
     void postServerSpecialize(const zygisk::ServerSpecializeArgs *) override {}
 
