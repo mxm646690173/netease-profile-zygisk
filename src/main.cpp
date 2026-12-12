@@ -9,6 +9,10 @@
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <cstdio>
+#include <string>
+#include <thread>
+#include <utility>
 #include "shadowhook.h"
 #include "zygisk.hpp"
 
@@ -18,6 +22,72 @@
 
 // 阶段1灰度开关：默认关闭，本阶段不安装任何 hook。
 static constexpr bool kEnableCpuinfoHook = false;
+
+// ---- 阶段1：libnetdev CHardwareInfo::readFile ARM cpuinfo hook（默认关闭，灰度才启用）----
+static const char kArmCpuinfo[] =
+    "processor\t: 0\n"
+    "model name\t: ARMv8 processor rev 1 (aarch64)\n"
+    "Features\t: fp asimd aes pmull sha1 sha2 crc32 atomics\n"
+    "CPU implementer\t: 0x4e\n"
+    "CPU architecture: 8\n"
+    "CPU variant\t: 0x02\n"
+    "CPU part\t: 0x000\n"
+    "CPU revision\t: 1\n";
+
+// 真实 C++ 签名：返回 std::string（x8 sret），std::string 按值以 invisible reference 传（x1），x0=this。
+using ReadFileFn = std::string (*)(void *, std::string);
+static ReadFileFn g_orig_readFile = nullptr;
+static void *g_stub_readFile = nullptr;
+static volatile bool g_hook_ok = false;
+// 仅在命中网易云目标进程时才允许安装 hook（preAppSpecialize 中置位），与 kEnableCpuinfoHook 并列双保险。
+static volatile bool g_is_netease_target = false;
+
+static std::string readFile_proxy(void *self, std::string path) {
+    if (!g_hook_ok || !g_orig_readFile)
+        return g_orig_readFile ? g_orig_readFile(self, std::move(path)) : std::string();
+    if (path.size() == 13 && std::memcmp(path.data(), "/proc/cpuinfo", 13) == 0)
+        return std::string(kArmCpuinfo, sizeof(kArmCpuinfo) - 1);
+    return g_orig_readFile(self, std::move(path));
+}
+
+static void install_cpuinfo_hook() {
+    // 上线灰度时把 kEnableCpuinfoHook 改为 true；默认 false 保证绝不意外 hook。
+    if (!kEnableCpuinfoHook) return;
+    if (!g_is_netease_target) return;  // 仅目标进程安装，避免影响其他 app
+    std::thread([]() {
+        const char *kLib = "libnetdev-1.0.0.so";
+        const uintptr_t kOffset = 0x2e698;  // CHardwareInfo::readFile 相对 so 基址偏移（architect 实证）
+        for (int i = 0; i < 100; ++i) {     // 最多 10s，每 100ms 轮询
+            FILE *fp = fopen("/proc/self/maps", "r");
+            if (!fp) { usleep(100000); continue; }
+            char line[512];
+            uintptr_t base = 0;
+            while (fgets(line, sizeof(line), fp)) {
+                if (strstr(line, kLib) == nullptr) continue;
+                unsigned long start = 0;
+                if (sscanf(line, "%lx-", &start) == 1) { base = static_cast<uintptr_t>(start); break; }
+            }
+            fclose(fp);
+            if (base != 0) {
+                void *addr = reinterpret_cast<void *>(base + kOffset);
+                void *stub = shadowhook_hook_func_addr(addr, reinterpret_cast<void *>(&readFile_proxy),
+                                                       reinterpret_cast<void **>(&g_orig_readFile));
+                if (stub != nullptr) {
+                    g_stub_readFile = stub;
+                    g_hook_ok = true;
+                    LOGI("cpuinfo hook OK base=%llx addr=%llx",
+                         static_cast<unsigned long long>(base), static_cast<unsigned long long>(addr));
+                } else {
+                    int err = shadowhook_get_errno();
+                    LOGE("cpuinfo hook failed errno=%d errmsg=%s", err, shadowhook_to_errmsg(err));
+                }
+                return;  // 成功或明确失败都结束，绝不无限重试
+            }
+            usleep(100000);
+        }
+        LOGE("cpuinfo hook: libnetdev not found in 10s, skip");
+    }).detach();
+}
 
 // libmsaoaidsec.so anti-tamper self-kill executes:
 //   mov eax, 0xdead1007 ; mov byte ptr [rax], 0x61
@@ -132,6 +202,7 @@ public:
         bool target = strstr(name, "com.netease.cloudmusic") != nullptr;
         env->ReleaseStringUTFChars(args->nice_name, name);
         is_target = target;
+        g_is_netease_target = target;
         if (target) {
             LOGI("target app detected");
             api->setOption(zygisk::FORCE_DENYLIST_UNMOUNT);
@@ -141,7 +212,10 @@ public:
         }
     }
 
-    void postAppSpecialize(const zygisk::AppSpecializeArgs *) override { /* no-op: houdini owns cpuinfo */ }
+    void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
+        // houdini 负责 /proc/cpuinfo 的 bind mount；这里仅在灰度开启时安装 ARM readFile hook。
+        install_cpuinfo_hook();
+    }
     void preServerSpecialize(zygisk::ServerSpecializeArgs *) override {}
     void postServerSpecialize(const zygisk::ServerSpecializeArgs *) override {}
 
