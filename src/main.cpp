@@ -9,11 +9,15 @@
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include "shadowhook.h"
 #include "zygisk.hpp"
 
 #define LOG_TAG "NeteaseProfileZygisk"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+// 阶段1灰度开关：默认关闭，本阶段不安装任何 hook。
+static constexpr bool kEnableCpuinfoHook = false;
 
 // libmsaoaidsec.so anti-tamper self-kill executes:
 //   mov eax, 0xdead1007 ; mov byte ptr [rax], 0x61
@@ -116,6 +120,9 @@ public:
         this->api = api;
         this->env = env;
         LOGI("onLoad");
+        int sh_rc = shadowhook_init(SHADOWHOOK_MODE_SHARED, false);
+        if (sh_rc == 0) LOGI("shadowhook_init OK rc=%d", sh_rc);
+        else LOGE("shadowhook_init failed rc=%d init_errno=%d", sh_rc, shadowhook_get_init_errno());
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
