@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -119,6 +120,7 @@ static void ensure_characteristics_property() {
 // ---- P1: 展示属性 resetprop（opt-in，默认关闭；只改 model/brand/manufacturer，绝不碰 ABI/bridge）----
 static const char kDisplayPropFlag[] = "/data/local/tmp/enable_display_prop_fix";
 static const char kProcfsEmptyFlag[] = "/data/local/tmp/enable_procfs_return_empty";
+static const char kProcfsObserveFlag[] = "/data/local/tmp/enable_procfs_observe";
 static std::atomic<bool> g_procfs_hook_on{false};
 #if defined(__x86_64__)
 // ---- procfs fopen inline hook (x86_64 only, opt-in via kProcfsEmptyFlag) ----
@@ -150,6 +152,28 @@ static inline void procfs_log_rate_limited(const char *event, const char *path) 
     if (now - g_procfs_log_at < 2) return;
     g_procfs_log_at = now;
     LOGI("%s pid=%d tid=%d path=%s", event, getpid(), gettid(), path ? path : "(null)");
+}
+
+// Observation mode: same 2-second rate-limit gate as procfs_log_rate_limited().
+// Records WHO opened the procfs path, never the file content and never changes
+// the fopen result.
+static inline void procfs_log_observe(const char *pathname, void *ra) {
+    time_t now = time(nullptr);
+    if (now - g_procfs_log_at < 2) return;
+    g_procfs_log_at = now;
+
+    Dl_info di;
+    const char *caller = "?";
+    unsigned long off = 0;
+    if (dladdr(ra, &di) != 0 && di.dli_fname != nullptr) {
+        caller = di.dli_fname;
+        off = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(ra) -
+                                         reinterpret_cast<uintptr_t>(di.dli_fbase));
+    }
+    char tname[16] = {0};
+    if (prctl(PR_GET_NAME, tname, 0UL, 0UL, 0UL) != 0) tname[0] = '\0';
+    LOGI("PROCFS_OBSERVE tid=%d path=%s ra=%p caller=%s off=%#lx thread=%s",
+         gettid(), pathname ? pathname : "(null)", ra, caller, off, tname);
 }
 
 extern "C" FILE *proxy_fopen(const char *pathname, const char *mode);
@@ -333,20 +357,15 @@ extern "C" FILE *proxy_fopen(const char *pathname, const char *mode) {
         return orig(pathname, mode);
     }
     if (g_procfs_arm64_guest) {
-        // P1-3: whitelist SKIP gets its own log; PROCFS_HIT is only for real /dev/null.
+        // Whitelist SKIP keeps its own log; observation still passes through.
         procfs_log_rate_limited("PROCFS_WHITELIST_SKIP", pathname);
         return orig(pathname, mode);
     }
     if (procfs_path_is_target(pathname)) {
-        // P1-2: preserve caller intent for writable/append/update modes.
-        const char *devmode = "r";
-        if (mode != nullptr &&
-            (strchr(mode, 'w') != nullptr || strchr(mode, 'a') != nullptr ||
-             strchr(mode, '+') != nullptr)) {
-            devmode = "w";
-        }
-        procfs_log_rate_limited("PROCFS_HIT", pathname);
-        return orig("/dev/null", devmode);
+        // Observation mode: record who is reading, NEVER alter the return value.
+        void *ra = __builtin_return_address(0);
+        procfs_log_observe(pathname, ra);
+        return orig(pathname, mode);
     }
     if (strncmp(pathname, "/proc/", 6) == 0) procfs_log_rate_limited("PROCFS_SEEN", pathname);
     return orig(pathname, mode);
@@ -528,14 +547,16 @@ public:
                 mumu_per_app_cpuinfo_mount();
             }
 #if defined(__x86_64__)
-            // P0-3: patch in pre (single-threaded fork window), only for target + flag.
-            if (access(kProcfsEmptyFlag, F_OK) == 0) {
+            // Both flags required: return-empty behavior is gone; observe-only hook.
+            // Only kProcfsEmptyFlag present => no install (avoids old Dobby crash).
+            if (access(kProcfsEmptyFlag, F_OK) == 0 &&
+                access(kProcfsObserveFlag, F_OK) == 0) {
                 install_procfs_hook();
                 if (g_procfs_hook_installed) {
                     g_procfs_hook_on.store(true);
-                    LOGI("procfs empty: flag on, fopen hook active (pre)");
+                    LOGI("procfs observe: both flags on, fopen hook active (pre)");
                 } else {
-                    LOGE("procfs empty: install failed, SKIP");
+                    LOGE("procfs observe: install failed, SKIP");
                 }
             }
 #endif
