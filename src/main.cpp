@@ -130,7 +130,8 @@ typedef FILE *(*fopen_t)(const char *, const char *);
 
 static fopen_t g_orig_fopen = nullptr;
 static fopen_t g_orig_fopen_trampoline = nullptr;
-static uint8_t g_fopen_backup[12];
+static uint8_t g_fopen_backup[16];
+static size_t g_fopen_patch_len = 12;  // proven boundary: 12 (pattern A) or 13 (pattern B)
 static uint8_t *g_fopen_trampoline_mem = nullptr;
 static uintptr_t g_fopen_resume_addr = 0;  // absolute jump slot, never clobbers RAX
 static bool g_procfs_hook_installed = false;
@@ -172,11 +173,12 @@ static bool procfs_hook_one(uintptr_t target, uintptr_t proxy, uint8_t *backup,
                             uint8_t **trampoline_mem_out) {
     if (target == 0 || proxy == 0 || backup == nullptr || trampoline_mem_out == nullptr) return false;
 
+    const size_t len = g_fopen_patch_len;  // proven by procfs_entry_boundary_valid()
     long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0) return false;
     uintptr_t page = target & ~static_cast<uintptr_t>(page_size - 1);
     size_t protected_len = static_cast<size_t>(page_size);
-    if (target - page + 12 > static_cast<uintptr_t>(page_size)) {
+    if (target - page + len > static_cast<uintptr_t>(page_size)) {
         protected_len += static_cast<size_t>(page_size);
     }
 
@@ -188,18 +190,19 @@ static bool procfs_hook_one(uintptr_t target, uintptr_t proxy, uint8_t *backup,
     }
 
     uint8_t *out = static_cast<uint8_t *>(trampoline);
-    memcpy(backup, reinterpret_cast<const void *>(target), 12);
-    memcpy(out, backup, 12);
-    g_fopen_resume_addr = target + 12;
+    memcpy(backup, reinterpret_cast<const void *>(target), len);
+    memcpy(out, backup, len);
+    g_fopen_resume_addr = target + len;
     // ff 25 00 00 00 00: jmp qword ptr [rip+0]; next 8 bytes: absolute resume addr.
     // Unlike movabs rax,<addr> + jmp rax, this preserves RAX across the trampoline.
-    out[12] = 0xff;
-    out[13] = 0x25;
-    out[14] = 0x00;
-    out[15] = 0x00;
-    out[16] = 0x00;
-    out[17] = 0x00;
-    for (int i = 0; i < 8; ++i) out[18 + i] = static_cast<uint8_t>(g_fopen_resume_addr >> (i * 8));
+    // Trampoline layout: [len original bytes][ff 25 00 00 00 00][abs64] = len + 14.
+    out[len]     = 0xff;
+    out[len + 1] = 0x25;
+    out[len + 2] = 0x00;
+    out[len + 3] = 0x00;
+    out[len + 4] = 0x00;
+    out[len + 5] = 0x00;
+    for (int i = 0; i < 8; ++i) out[len + 6 + i] = static_cast<uint8_t>(g_fopen_resume_addr >> (i * 8));
 
     if (mprotect(reinterpret_cast<void *>(page), protected_len,
                  PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
@@ -208,30 +211,39 @@ static bool procfs_hook_one(uintptr_t target, uintptr_t proxy, uint8_t *backup,
         return false;
     }
 
-    uint8_t patch[12];
+    // Entry patch: 12-byte movabs rax,proxy + jmp rax; pad to len with NOPs
+    // (only relevant for pattern B where len == 13).
+    uint8_t patch[16] = {0};
     patch[0] = 0x48;
     patch[1] = 0xb8;
     for (int i = 0; i < 8; ++i) patch[2 + i] = static_cast<uint8_t>(proxy >> (i * 8));
     patch[10] = 0xff;
     patch[11] = 0xe0;
-    memcpy(reinterpret_cast<void *>(target), patch, sizeof(patch));
-    __builtin___clear_cache(reinterpret_cast<char *>(target), reinterpret_cast<char *>(target + 12));
-    __builtin___clear_cache(reinterpret_cast<char *>(out), reinterpret_cast<char *>(out + 26));
+    for (size_t i = 12; i < len; ++i) patch[i] = 0x90;
+    memcpy(reinterpret_cast<void *>(target), patch, len);
+    __builtin___clear_cache(reinterpret_cast<char *>(target), reinterpret_cast<char *>(target + len));
+    __builtin___clear_cache(reinterpret_cast<char *>(out), reinterpret_cast<char *>(out + len + 14));
 
     *trampoline_mem_out = out;
     return true;
 }
 
 // P0: conservative instruction-boundary validation without capstone.
-// CMakeLists links only "log" (no capstone), so we whitelist an exact prologue
-// byte pattern whose instruction boundaries are manually verified to end at
-// offset 12. Any unrecognized prologue => SKIP (fail-open, fopen untouched).
-// Verified pattern A on x86_64:
+// CMakeLists links only "log" (no capstone), so we whitelist exact prologue
+// byte patterns whose instruction boundaries are manually verified.
+// Any unrecognized prologue => SKIP (fail-open, fopen untouched).
+// Verified pattern A (offset 12) on x86_64:
 //   f3 0f 1e fa  endbr64          (4 bytes)  -> 4
 //   55           push rbp         (1 byte)   -> 5
 //   48 89 e5     mov rbp, rsp     (3 bytes)  -> 8
 //   48 83 ec XX  sub rsp, imm8    (4 bytes)  -> 12  (XX = imm8, wildcard)
-// Offset 12 is therefore provably an instruction boundary.
+// Verified pattern B (offset 13), observed on device libc.so:
+//   55           push rbp         (1 byte)   -> 1
+//   48 89 e5     mov rbp, rsp     (3 bytes)  -> 4
+//   41 57        push r15         (2 bytes)  -> 6
+//   41 56        push r14         (2 bytes)  -> 8
+//   53           push rbx         (1 byte)   -> 9
+//   48 83 ec XX  sub rsp, imm8    (4 bytes)  -> 13  (XX = imm8, wildcard)
 static bool procfs_entry_boundary_valid(uintptr_t target) {
     uint8_t e[16];
     memcpy(e, reinterpret_cast<const void *>(target), sizeof(e));
@@ -243,12 +255,25 @@ static bool procfs_entry_boundary_valid(uintptr_t target) {
         e[4] == 0x55 &&
         e[5] == 0x48 && e[6] == 0x89 && e[7] == 0xe5 &&
         e[8] == 0x48 && e[9] == 0x83 && e[10] == 0xec;  // e[11] = imm8 wildcard
-    if (!patA) {
-        LOGE("procfs hook: entry bytes not in known-safe boundary whitelist, SKIP");
-        return false;
+    const bool patB =
+        e[0] == 0x55 &&
+        e[1] == 0x48 && e[2] == 0x89 && e[3] == 0xe5 &&
+        e[4] == 0x41 && e[5] == 0x57 &&
+        e[6] == 0x41 && e[7] == 0x56 &&
+        e[8] == 0x53 &&
+        e[9] == 0x48 && e[10] == 0x83 && e[11] == 0xec;  // e[12] = imm8 wildcard
+    if (patA) {
+        g_fopen_patch_len = 12;
+        LOGI("procfs hook: entry boundary proven at offset 12 (pattern A)");
+        return true;
     }
-    LOGI("procfs hook: entry boundary proven at offset 12 (pattern A)");
-    return true;
+    if (patB) {
+        g_fopen_patch_len = 13;
+        LOGI("procfs hook: entry boundary proven at offset 13 (pattern B)");
+        return true;
+    }
+    LOGE("procfs hook: entry bytes not in known-safe boundary whitelist, SKIP");
+    return false;
 }
 
 static void install_procfs_hook() {
@@ -280,7 +305,7 @@ static void install_procfs_hook() {
     }
     g_orig_fopen = reinterpret_cast<fopen_t>(sym);
 
-    // P0: prove 12-byte patch is on whole-instruction boundaries BEFORE any
+    // P0: prove the patch length is on a whole-instruction boundary BEFORE any
     // mprotect/patch. Cannot prove => SKIP (fail-open, fopen untouched).
     if (!procfs_entry_boundary_valid(reinterpret_cast<uintptr_t>(g_orig_fopen))) {
         return;
