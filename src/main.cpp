@@ -1,5 +1,9 @@
 #include <android/log.h>
+#include <atomic>
 #include <cerrno>
+#include <dlfcn.h>
+#include <time.h>
+#include <sys/types.h>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -114,6 +118,216 @@ static void ensure_characteristics_property() {
 
 // ---- P1: 展示属性 resetprop（opt-in，默认关闭；只改 model/brand/manufacturer，绝不碰 ABI/bridge）----
 static const char kDisplayPropFlag[] = "/data/local/tmp/enable_display_prop_fix";
+static const char kProcfsEmptyFlag[] = "/data/local/tmp/enable_procfs_return_empty";
+static std::atomic<bool> g_procfs_hook_on{false};
+#if defined(__x86_64__)
+// ---- procfs fopen inline hook (x86_64 only, opt-in via kProcfsEmptyFlag) ----
+// NOTE: no ucontext/REG_RAX/greg_t is used here. If abort-signal inspection is
+//       added later, keep every REG_RAX/greg_t reference inside this guard.
+//       The trampoline uses an absolute indirect jmp through a static slot, so it
+//       preserves RAX (no register is clobbered before reaching the original code).
+typedef FILE *(*fopen_t)(const char *, const char *);
+
+static fopen_t g_orig_fopen = nullptr;
+static fopen_t g_orig_fopen_trampoline = nullptr;
+static uint8_t g_fopen_backup[12];
+static uint8_t *g_fopen_trampoline_mem = nullptr;
+static uintptr_t g_fopen_resume_addr = 0;  // absolute jump slot, never clobbers RAX
+static bool g_procfs_hook_installed = false;
+static bool g_procfs_arm64_guest = false;
+static time_t g_procfs_log_at = 0;
+
+static inline bool procfs_path_is_target(const char *path) {
+    return strcmp(path, "/proc/self/maps") == 0 ||
+           strcmp(path, "/proc/mounts") == 0 ||
+           strcmp(path, "/proc/self/mounts") == 0 ||
+           strstr(path, "mountinfo") != nullptr;
+}
+
+static inline void procfs_log_rate_limited(const char *event, const char *path) {
+    time_t now = time(nullptr);
+    if (now - g_procfs_log_at < 2) return;
+    g_procfs_log_at = now;
+    LOGI("%s pid=%d tid=%d path=%s", event, getpid(), gettid(), path ? path : "(null)");
+}
+
+extern "C" FILE *proxy_fopen(const char *pathname, const char *mode);
+
+// P0-4: ARM64 guest (houdini) detection, run once in install (single-thread window).
+static bool procfs_is_houdini_guest() {
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[4096];
+    ssize_t n;
+    bool found = false;
+    while ((n = read(fd, buf, sizeof(buf) - 1)) > 0) {
+        buf[n] = '\0';
+        if (strstr(buf, "houdini") != nullptr) { found = true; break; }
+    }
+    close(fd);
+    return found;
+}
+
+static bool procfs_hook_one(uintptr_t target, uintptr_t proxy, uint8_t *backup,
+                            uint8_t **trampoline_mem_out) {
+    if (target == 0 || proxy == 0 || backup == nullptr || trampoline_mem_out == nullptr) return false;
+
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) return false;
+    uintptr_t page = target & ~static_cast<uintptr_t>(page_size - 1);
+    size_t protected_len = static_cast<size_t>(page_size);
+    if (target - page + 12 > static_cast<uintptr_t>(page_size)) {
+        protected_len += static_cast<size_t>(page_size);
+    }
+
+    void *trampoline = mmap(nullptr, static_cast<size_t>(page_size), PROT_READ | PROT_WRITE | PROT_EXEC,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (trampoline == MAP_FAILED) {
+        LOGE("procfs hook: trampoline mmap failed errno=%d", errno);
+        return false;
+    }
+
+    uint8_t *out = static_cast<uint8_t *>(trampoline);
+    memcpy(backup, reinterpret_cast<const void *>(target), 12);
+    memcpy(out, backup, 12);
+    g_fopen_resume_addr = target + 12;
+    // ff 25 00 00 00 00: jmp qword ptr [rip+0]; next 8 bytes: absolute resume addr.
+    // Unlike movabs rax,<addr> + jmp rax, this preserves RAX across the trampoline.
+    out[12] = 0xff;
+    out[13] = 0x25;
+    out[14] = 0x00;
+    out[15] = 0x00;
+    out[16] = 0x00;
+    out[17] = 0x00;
+    for (int i = 0; i < 8; ++i) out[18 + i] = static_cast<uint8_t>(g_fopen_resume_addr >> (i * 8));
+
+    if (mprotect(reinterpret_cast<void *>(page), protected_len,
+                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        LOGE("procfs hook: mprotect failed errno=%d", errno);
+        munmap(trampoline, static_cast<size_t>(page_size));
+        return false;
+    }
+
+    uint8_t patch[12];
+    patch[0] = 0x48;
+    patch[1] = 0xb8;
+    for (int i = 0; i < 8; ++i) patch[2 + i] = static_cast<uint8_t>(proxy >> (i * 8));
+    patch[10] = 0xff;
+    patch[11] = 0xe0;
+    memcpy(reinterpret_cast<void *>(target), patch, sizeof(patch));
+    __builtin___clear_cache(reinterpret_cast<char *>(target), reinterpret_cast<char *>(target + 12));
+    __builtin___clear_cache(reinterpret_cast<char *>(out), reinterpret_cast<char *>(out + 26));
+
+    *trampoline_mem_out = out;
+    return true;
+}
+
+// P0: conservative instruction-boundary validation without capstone.
+// CMakeLists links only "log" (no capstone), so we whitelist an exact prologue
+// byte pattern whose instruction boundaries are manually verified to end at
+// offset 12. Any unrecognized prologue => SKIP (fail-open, fopen untouched).
+// Verified pattern A on x86_64:
+//   f3 0f 1e fa  endbr64          (4 bytes)  -> 4
+//   55           push rbp         (1 byte)   -> 5
+//   48 89 e5     mov rbp, rsp     (3 bytes)  -> 8
+//   48 83 ec XX  sub rsp, imm8    (4 bytes)  -> 12  (XX = imm8, wildcard)
+// Offset 12 is therefore provably an instruction boundary.
+static bool procfs_entry_boundary_valid(uintptr_t target) {
+    uint8_t e[16];
+    memcpy(e, reinterpret_cast<const void *>(target), sizeof(e));
+    LOGI("procfs hook: fopen entry[0..15]=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
+         e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7],
+         e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]);
+    const bool patA =
+        e[0] == 0xf3 && e[1] == 0x0f && e[2] == 0x1e && e[3] == 0xfa &&
+        e[4] == 0x55 &&
+        e[5] == 0x48 && e[6] == 0x89 && e[7] == 0xe5 &&
+        e[8] == 0x48 && e[9] == 0x83 && e[10] == 0xec;  // e[11] = imm8 wildcard
+    if (!patA) {
+        LOGE("procfs hook: entry bytes not in known-safe boundary whitelist, SKIP");
+        return false;
+    }
+    LOGI("procfs hook: entry boundary proven at offset 12 (pattern A)");
+    return true;
+}
+
+static void install_procfs_hook() {
+    if (g_procfs_hook_installed) return;
+
+    // P0-4: houdini / ARM64 guest -> whitelist passthrough, do not patch anything.
+    g_procfs_arm64_guest = procfs_is_houdini_guest();
+    if (g_procfs_arm64_guest) {
+        LOGI("procfs hook: houdini/ARM64 guest detected, SKIP (whitelist passthrough)");
+        return;
+    }
+
+    // P0-2: resolve fopen from libc.so explicitly; verify it lives in the libc mapping.
+    void *libc = dlopen("libc.so", RTLD_NOW);
+    if (libc == nullptr) {
+        LOGE("procfs hook: dlopen libc.so failed, SKIP");
+        return;
+    }
+    void *sym = dlsym(libc, "fopen");
+    if (sym == nullptr) {
+        LOGE("procfs hook: dlsym fopen failed, SKIP");
+        return;
+    }
+    Dl_info info;
+    if (dladdr(sym, &info) == 0 || info.dli_fname == nullptr ||
+        strstr(info.dli_fname, "libc.so") == nullptr) {
+        LOGE("procfs hook: fopen not in libc mapping, SKIP");
+        return;
+    }
+    g_orig_fopen = reinterpret_cast<fopen_t>(sym);
+
+    // P0: prove 12-byte patch is on whole-instruction boundaries BEFORE any
+    // mprotect/patch. Cannot prove => SKIP (fail-open, fopen untouched).
+    if (!procfs_entry_boundary_valid(reinterpret_cast<uintptr_t>(g_orig_fopen))) {
+        return;
+    }
+
+    if (!procfs_hook_one(reinterpret_cast<uintptr_t>(g_orig_fopen),
+                         reinterpret_cast<uintptr_t>(&proxy_fopen),
+                         g_fopen_backup, &g_fopen_trampoline_mem)) {
+        LOGE("procfs hook: install fopen failed, SKIP");
+        g_orig_fopen = nullptr;  // full rollback: target was never patched
+        return;
+    }
+    g_orig_fopen_trampoline = reinterpret_cast<fopen_t>(g_fopen_trampoline_mem);
+    g_procfs_hook_installed = true;
+    LOGI("procfs hook: installed fopen inline hook");
+}
+
+extern "C" FILE *proxy_fopen(const char *pathname, const char *mode) {
+    fopen_t orig = g_orig_fopen_trampoline;
+    if (orig == nullptr) {
+        // fail-open: trampoline not ready, call real libc fopen (still unpatched)
+        return g_orig_fopen ? g_orig_fopen(pathname, mode) : nullptr;
+    }
+    if (!g_procfs_hook_on.load(std::memory_order_acquire) || pathname == nullptr) {
+        return orig(pathname, mode);
+    }
+    if (g_procfs_arm64_guest) {
+        // P1-3: whitelist SKIP gets its own log; PROCFS_HIT is only for real /dev/null.
+        procfs_log_rate_limited("PROCFS_WHITELIST_SKIP", pathname);
+        return orig(pathname, mode);
+    }
+    if (procfs_path_is_target(pathname)) {
+        // P1-2: preserve caller intent for writable/append/update modes.
+        const char *devmode = "r";
+        if (mode != nullptr &&
+            (strchr(mode, 'w') != nullptr || strchr(mode, 'a') != nullptr ||
+             strchr(mode, '+') != nullptr)) {
+            devmode = "w";
+        }
+        procfs_log_rate_limited("PROCFS_HIT", pathname);
+        return orig("/dev/null", devmode);
+    }
+    if (strncmp(pathname, "/proc/", 6) == 0) procfs_log_rate_limited("PROCFS_SEEN", pathname);
+    return orig(pathname, mode);
+}
+#endif  // defined(__x86_64__)
+
 static const char kDisplayPropBackup[] = "/data/local/tmp/display_prop_backup.txt";
 
 static void display_resetprop_one(const char *key, const char *value) {
@@ -288,6 +502,18 @@ public:
                 // post 实测 unshare EPERM（app 进程无 CAP_SYS_ADMIN），故时机必须是 pre。
                 mumu_per_app_cpuinfo_mount();
             }
+#if defined(__x86_64__)
+            // P0-3: patch in pre (single-threaded fork window), only for target + flag.
+            if (access(kProcfsEmptyFlag, F_OK) == 0) {
+                install_procfs_hook();
+                if (g_procfs_hook_installed) {
+                    g_procfs_hook_on.store(true);
+                    LOGI("procfs empty: flag on, fopen hook active (pre)");
+                } else {
+                    LOGE("procfs empty: install failed, SKIP");
+                }
+            }
+#endif
         }
     }
 
