@@ -16,6 +16,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 #include <cstdio>
+#include <cstdlib>
 #include <sys/system_properties.h>
 #include "zygisk.hpp"
 
@@ -139,6 +140,8 @@ static uintptr_t g_fopen_resume_addr = 0;  // absolute jump slot, never clobbers
 static bool g_procfs_hook_installed = false;
 static bool g_procfs_arm64_guest = false;
 static time_t g_procfs_log_at = 0;
+static int g_target_guest_log_burst = 0;      // TARGET_GUEST logs in current window
+static time_t g_target_guest_log_window = 0;  // window start (seconds)
 
 static inline bool procfs_path_is_target(const char *path) {
     return strcmp(path, "/proc/self/maps") == 0 ||
@@ -154,26 +157,178 @@ static inline void procfs_log_rate_limited(const char *event, const char *path) 
     LOGI("%s pid=%d tid=%d path=%s", event, getpid(), gettid(), path ? path : "(null)");
 }
 
-// Observation mode: same 2-second rate-limit gate as procfs_log_rate_limited().
-// Records WHO opened the procfs path, never the file content and never changes
-// the fopen result.
-static inline void procfs_log_observe(const char *pathname, void *ra) {
-    time_t now = time(nullptr);
-    if (now - g_procfs_log_at < 2) return;
-    g_procfs_log_at = now;
+// ---- Address-region pre-collection (install window, single-threaded only) ----
+// proxy_fopen NEVER reads /proc/self/maps; all regions are cached once here.
+enum ProcfsRegionClass {
+    RC_TARGET_GUEST = 0,
+    RC_HOUDINI_LIBNB,
+    RC_JAVAHELPER,
+    RC_DOBBY_LSPOSED,
+    RC_COUNT
+};
 
-    Dl_info di;
-    const char *caller = "?";
-    unsigned long off = 0;
-    if (dladdr(ra, &di) != 0 && di.dli_fname != nullptr) {
-        caller = di.dli_fname;
-        off = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(ra) -
-                                         reinterpret_cast<uintptr_t>(di.dli_fbase));
+struct ProcfsRegion {
+    uintptr_t start;
+    uintptr_t end;
+    char path[160];
+};
+
+static ProcfsRegion g_procfs_regions[RC_COUNT][8];
+static int g_procfs_region_counts[RC_COUNT] = {0, 0, 0, 0};
+static const char *const g_procfs_class_names[RC_COUNT] = {
+    "TARGET_GUEST", "HOUDINI_LIBNB", "JAVAHELPER", "DOBBY_LSPOSED"
+};
+
+static ProcfsRegionClass procfs_region_classify_path(const char *path) {
+    if (path == nullptr) return RC_COUNT;
+    if (strstr(path, "/lib/arm64/") != nullptr &&
+        (strstr(path, "libnetdev") != nullptr ||
+         strstr(path, "libnetmobsec") != nullptr ||
+         strstr(path, "libmsaoaidsec") != nullptr)) {
+        return RC_TARGET_GUEST;
     }
+    if (strstr(path, "libhoudini.so") != nullptr || strstr(path, "libnb.so") != nullptr)
+        return RC_HOUDINI_LIBNB;
+    if (strstr(path, "libjavahelper.so") != nullptr)
+        return RC_JAVAHELPER;
+    if (strstr(path, "libriru") != nullptr || strstr(path, "lsposed") != nullptr ||
+        strstr(path, "dobby") != nullptr || strstr(path, "/data/adb/modules") != nullptr) {
+        return RC_DOBBY_LSPOSED;
+    }
+    return RC_COUNT;
+}
+
+static void procfs_parse_map_line(char *line) {
+    char *dash = strchr(line, '-');
+    if (dash == nullptr) return;
+    *dash = '\0';
+    uintptr_t start = static_cast<uintptr_t>(strtoull(line, nullptr, 16));
+    char *p = dash + 1;
+    while (*p && *p != ' ') ++p; while (*p == ' ') ++p;  // end
+    while (*p && *p != ' ') ++p; while (*p == ' ') ++p;  // perms
+    while (*p && *p != ' ') ++p; while (*p == ' ') ++p;  // offset
+    while (*p && *p != ' ') ++p; while (*p == ' ') ++p;  // dev
+    while (*p && *p != ' ') ++p; while (*p == ' ') ++p;  // inode
+    if (*p == '\0') return;
+    ProcfsRegionClass cls = procfs_region_classify_path(p);
+    if (cls == RC_COUNT) return;
+    int &cnt = g_procfs_region_counts[cls];
+    if (cnt >= 8) return;
+    ProcfsRegion &r = g_procfs_regions[cls][cnt];
+    r.start = start;
+    r.end = static_cast<uintptr_t>(strtoull(dash + 1, nullptr, 16));
+    strncpy(r.path, p, sizeof(r.path) - 1);
+    r.path[sizeof(r.path) - 1] = '\0';
+    ++cnt;
+}
+
+static void procfs_collect_regions() {
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char buf[8192];
+    char line[512];
+    size_t line_len = 0;
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; ++i) {
+            char c = buf[i];
+            if (c == '\n') {
+                line[line_len] = '\0';
+                procfs_parse_map_line(line);
+                line_len = 0;
+            } else if (line_len + 1 < sizeof(line)) {
+                line[line_len++] = c;
+            }
+        }
+    }
+    if (line_len > 0) { line[line_len] = '\0'; procfs_parse_map_line(line); }
+    close(fd);
+    int total = 0;
+    for (int c = 0; c < RC_COUNT; ++c) total += g_procfs_region_counts[c];
+    LOGI("procfs observe: pre-collected %d address regions", total);
+}
+
+static const char *procfs_classify_ra(uintptr_t a, const char **so_out, unsigned long *off_out) {
+    for (int cls = 0; cls < RC_COUNT; ++cls) {
+        for (int i = 0; i < g_procfs_region_counts[cls]; ++i) {
+            const ProcfsRegion &r = g_procfs_regions[cls][i];
+            if (a >= r.start && a < r.end) {
+                *so_out = r.path;
+                *off_out = static_cast<unsigned long>(a - r.start);
+                return g_procfs_class_names[cls];
+            }
+        }
+    }
+    Dl_info di;
+    if (dladdr(reinterpret_cast<void *>(a), &di) != 0 && di.dli_fname != nullptr) {
+        *so_out = di.dli_fname;
+        *off_out = static_cast<unsigned long>(a - reinterpret_cast<uintptr_t>(di.dli_fbase));
+        const char *f = di.dli_fname;
+        if (strstr(f, "libc.so") != nullptr || strstr(f, "libart.so") != nullptr) return "ART_LIBC";
+        if (strstr(f, "libhoudini.so") != nullptr || strstr(f, "libnb.so") != nullptr) return "HOUDINI_LIBNB";
+        if (strstr(f, "libjavahelper.so") != nullptr) return "JAVAHELPER";
+        if (strstr(f, "libriru") != nullptr || strstr(f, "lsposed") != nullptr ||
+            strstr(f, "dobby") != nullptr || strstr(f, "/data/adb/modules") != nullptr) return "DOBBY_LSPOSED";
+        if (strstr(f, "/data/app/") != nullptr) return "TARGET_HOST_NATIVE";
+        return "UNKNOWN_ANON";
+    }
+    *so_out = "?";
+    *off_out = 0;
+    return "UNKNOWN_ANON";
+}
+
+// noinline + volatile RA slots: keep the 6 frame levels stable under -O.
+__attribute__((noinline)) static void procfs_log_observe(const char *pathname) {
+    volatile void *ras[6];
+    ras[0] = __builtin_return_address(0);
+    ras[1] = __builtin_return_address(1);
+    ras[2] = __builtin_return_address(2);
+    ras[3] = __builtin_return_address(3);
+    ras[4] = __builtin_return_address(4);
+    ras[5] = __builtin_return_address(5);
+
+    const char *cls[6];
+    const char *so[6];
+    unsigned long offs[6];
+    bool has_target_guest = false;
+    for (int i = 0; i < 6; ++i) {
+        uintptr_t a = reinterpret_cast<uintptr_t>(ras[i]);
+        cls[i] = procfs_classify_ra(a, &so[i], &offs[i]);
+        if (strcmp(cls[i], "TARGET_GUEST") == 0) has_target_guest = true;
+    }
+
+    time_t now = time(nullptr);
+    if (has_target_guest) {
+        // TARGET_GUEST: hard cap 5 logs per 2-second window (new window resets burst).
+        if (now != g_target_guest_log_window) {
+            g_target_guest_log_window = now;
+            g_target_guest_log_burst = 0;
+        }
+        if (g_target_guest_log_burst >= 5) return;
+        ++g_target_guest_log_burst;
+    } else {
+        // Ordinary logs: unchanged 2-second gate.
+        if (now - g_procfs_log_at < 2) return;
+        g_procfs_log_at = now;
+    }
+
     char tname[16] = {0};
     if (prctl(PR_GET_NAME, tname, 0UL, 0UL, 0UL) != 0) tname[0] = '\0';
-    LOGI("PROCFS_OBSERVE tid=%d path=%s ra=%p caller=%s off=%#lx thread=%s",
-         gettid(), pathname ? pathname : "(null)", ra, caller, off, tname);
+
+    char buf[1024];
+    size_t cap = sizeof(buf);
+    int w = snprintf(buf, cap, "PROCFS_OBSERVE2 tid=%d path=%s",
+                     gettid(), pathname ? pathname : "(null)");
+    size_t used = (w > 0 && static_cast<size_t>(w) < cap) ? static_cast<size_t>(w) : cap - 1;
+    for (int i = 0; i < 6 && used < cap - 1; ++i) {
+        w = snprintf(buf + used, cap - used, " [ra%d=%p cls=%s so=%s off=%#lx]",
+                     i, (void *)ras[i], cls[i], so[i], offs[i]);
+        if (w <= 0) break;
+        if (static_cast<size_t>(w) >= cap - used) { used = cap - 1; break; }
+        used += static_cast<size_t>(w);
+    }
+    if (used < cap - 1) snprintf(buf + used, cap - used, " thread=%s", tname);
+    LOGI("%s", buf);
 }
 
 extern "C" FILE *proxy_fopen(const char *pathname, const char *mode);
@@ -303,6 +458,10 @@ static bool procfs_entry_boundary_valid(uintptr_t target) {
 static void install_procfs_hook() {
     if (g_procfs_hook_installed) return;
 
+    // Pre-collect address regions once in the single-threaded install window.
+    // proxy_fopen never reads /proc/self/maps.
+    procfs_collect_regions();
+
     // P0-4: houdini / ARM64 guest -> whitelist passthrough, do not patch anything.
     g_procfs_arm64_guest = procfs_is_houdini_guest();
     if (g_procfs_arm64_guest) {
@@ -362,9 +521,8 @@ extern "C" FILE *proxy_fopen(const char *pathname, const char *mode) {
         return orig(pathname, mode);
     }
     if (procfs_path_is_target(pathname)) {
-        // Observation mode: record who is reading, NEVER alter the return value.
-        void *ra = __builtin_return_address(0);
-        procfs_log_observe(pathname, ra);
+        // Enhanced observation: multi-level RA + region classes, NEVER alter result.
+        procfs_log_observe(pathname);
         return orig(pathname, mode);
     }
     if (strncmp(pathname, "/proc/", 6) == 0) procfs_log_rate_limited("PROCFS_SEEN", pathname);
